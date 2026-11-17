@@ -1,0 +1,11 @@
+/* Keep dialog layout with the component; ordinary credential inputs are full width. */
+.credentials-dialog.sensitive-scan{width:min(530px,calc(100vw - 30px));max-height:calc(100dvh - 32px);overflow:auto;overflow-wrap:anywhere}
+.credentials-dialog.sensitive-scan .dialog-title{min-width:0}
+.credentials-dialog.sensitive-scan .dialog-title h2{min-width:0}
+.credentials-dialog.sensitive-scan .icon-button{flex:none}
+.credentials-dialog.sensitive-scan .sensitive-scan__hash{display:block;max-width:100%;margin:10px 0;overflow-wrap:anywhere;white-space:normal}
+.credentials-dialog.sensitive-scan .sensitive-scan__confirm{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;gap:10px;width:100%;max-width:100%;margin:20px 0;line-height:1.6;cursor:pointer}
+.credentials-dialog.sensitive-scan .sensitive-scan__confirm>input[type="checkbox"]{box-sizing:border-box;width:16px;min-width:16px;max-width:16px;height:16px;padding:0;margin:3px 0 0;accent-color:var(--cyan)}
+.credentials-dialog.sensitive-scan .sensitive-scan__confirm>span{min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.credentials-dialog.sensitive-scan .dialog-actions{flex-wrap:wrap;max-width:100%}
+.credentials-dialog.sensitive-scan .dialog-actions>.button{min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}

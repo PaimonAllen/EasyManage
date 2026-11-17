@@ -1,3 +1,4 @@
+import {useSpacePathMenu} from "./SpacePathMenu";
 import {SensitiveScanDialog} from "./SensitiveScanDialog";
 import {sensitiveScanPath} from "../lib/scanSafety";
 import {useScanBackView} from "./ScanBackNavigation";
@@ -20,6 +21,7 @@ export function ParentDirectoryButton({parent,onNavigate,disabled=false,onRootBa
 
 export function PagedSpaceVisualization({nodeId,scanId,result,onChoosePath,compact=false,onRootBack,hostname=nodeId}:{nodeId:string;hostname?:string;scanId:string;result:SpaceResult;onChoosePath:(path:string)=>void;compact?:boolean;onRootBack?:()=>void}){
   const [saved]=useState(()=>readSpaceView(nodeId,scanId));
+  const pathMenu=useSpacePathMenu();
   const [directory,setDirectory]=useState(saved?.directory??0);const [basis,setBasis]=useState<SpaceBasis>(saved?.basis??"allocated");
   const [treemapCollapsed,setTreemapCollapsed]=useState(saved?.treemapCollapsed===true);
   const [sort,setSort]=useState<SpaceSort>(saved?.sort??"size");const [ascending,setAscending]=useState(saved?.ascending??false);
@@ -152,7 +154,7 @@ export function PagedSpaceVisualization({nodeId,scanId,result,onChoosePath,compa
       const opened=expanded.has(entry.id);const child=pages.get(entry.id);
       const path=directoryPath([...p.ancestors,entry]);
       return <Fragment key={entry.id}><tr>
-        <td><div className="disk-explorer__entry disk-explorer__entry--group" style={{color:spaceEntryColor(entry,"label"),paddingLeft:`${Math.min(depth,16)*16}px`}}>
+        <td onContextMenu={e=>pathMenu.open(e,path)}><div className="disk-explorer__entry disk-explorer__entry--group" style={{color:spaceEntryColor(entry,"label"),paddingLeft:`${Math.min(depth,16)*16}px`}}>
           <button className="disk-explorer__expand" disabled={!expandable&&!manual} aria-label={(manual?(manualOpen.has(entry.id)?"收起目标扫描 ":"展开并扫描 "):opened?"折叠 ":"展开 ")+entry.name} aria-expanded={manual?manualOpen.has(entry.id):expandable?opened:undefined} onClick={()=>manual?toggleManual(entry.id,path):toggle(entry.id)}>{expandable||manual?((manual?manualOpen.has(entry.id):opened)?"▾":"▸"):"·"}</button>
           <button className="disk-explorer__name" title={(manual?"单击展开或收起目标扫描":"单击展开或收起，双击进入目录")+" · "+path} disabled={!expandable&&!manual} aria-expanded={manual?manualOpen.has(entry.id):expandable?expanded.has(entry.id):undefined} onClick={e=>{if(e.detail<2){manual?toggleManual(entry.id,path):toggle(entry.id);}}} onDoubleClick={()=>{if(!manual)navigate(entry.id);}} onKeyDown={e=>{if(!e.repeat&&(e.key==="Enter"||e.key===" ")){e.preventDefault();if(manual)toggleManual(entry.id,path);else if(e.key===" ")toggle(entry.id);else navigate(entry.id);}}}>{entry.kind==="directory"?"▰ ":"▱ "}{entry.name}</button>
           {manual&&<button className="disk-explorer__manual-action" onClick={()=>toggleManual(entry.id,path)}>{manualOpen.has(entry.id)?"收起":"展开扫描"}</button>}
@@ -174,7 +176,7 @@ export function PagedSpaceVisualization({nodeId,scanId,result,onChoosePath,compa
     {page?.direct&&<p className="disk-explorer__direct">本层文件及目录自身：<strong>{formatBytes(page.direct[basis])}{current.incomplete?" +":""}</strong> · {page.direct.files.toLocaleString()} 个直接文件 · 占当前目录 {current[basis]>0?(100*page.direct[basis]/current[basis]).toFixed(1):"0.0"}%<span className="hint">（包含目录元数据及未跟随的符号链接，不含子目录）</span></p>}
     </>}
     {result.scope==="all_local"&&<div className="disk-explorer__shortcuts"><span>本地文件系统</span><button className="button button--secondary button--small" onClick={()=>navigate(0)}>总览</button>{result.filesystems?.map(fs=><button key={fs.id} className="button button--secondary button--small" onClick={()=>navigate(fs.id)}>{fs.path} · {fs.filesystem}{fs.incomplete?" · 不完整":""}</button>)}</div>}
-    <nav className="disk-explorer__breadcrumbs" aria-label="目录层级">{(page?.ancestors??[current]).map((entry,index)=><span key={entry.id}>{index>0&&" / "}<button disabled={entry.id===directory} onClick={()=>navigate(entry.id)}>{entry.id===0&&result.scope==="all_local"?"全部本地磁盘":entry.name}</button></span>)}</nav>
+    <nav className="disk-explorer__breadcrumbs" aria-label="目录层级">{(page?.ancestors??[current]).map((entry,index)=><span key={entry.id}>{index>0&&" / "}<button disabled={entry.id===directory} onContextMenu={e=>pathMenu.open(e,directoryPath((page?.ancestors??[current]).slice(0,index+1)))} onClick={()=>navigate(entry.id)}>{entry.id===0&&result.scope==="all_local"?"全部本地磁盘":entry.name}</button></span>)}</nav>
     <div className="disk-explorer__toolbar"><label>统计口径<select value={basis} onChange={e=>setBasis(e.target.value as SpaceBasis)}><option value="allocated">实际磁盘占用</option><option value="apparent">文件大小（逻辑大小）</option></select></label>
       <button className="button button--secondary button--small" onClick={()=>{retained.current=new Set([directory]);setExpanded(new Set());setPages(old=>new Map([...old].filter(([id])=>id===directory)));}}>折叠全部</button>
       <button className="button button--secondary button--small" disabled={!page||navigating||(directory===0&&result.scope==="all_local")} onClick={()=>page&&onChoosePath(directoryPath(page.ancestors))}>将此目录设为扫描范围</button>
@@ -193,6 +195,7 @@ export function PagedSpaceVisualization({nodeId,scanId,result,onChoosePath,compa
     <div className="disk-explorer__filter"><label>筛选子目录<input value={search} maxLength={128} onChange={e=>setSearch(e.target.value)} placeholder="搜索子目录名称"/></label><span className="hint">矩形图显示前 40 个子目录，其余合并；本层文件占用单独汇总。</span></div>
     {error&&<p className="form-error" role="alert">{error} <button className="button button--secondary button--small" onClick={()=>void load(directory)}>重试加载</button></p>}{busy.has(directory)&&!page&&<p role="status">正在加载目录…</p>}
     {page&&<><div className="table-scroll disk-explorer__page-table" aria-busy={busy.has(directory)}>{busy.has(directory)&&<span className="disk-explorer__updating" role="status">正在更新目录…</span>}<table className="disk-explorer__tree disk-explorer__tree--paged"><colgroup><col style={{width:"34%"}}/><col style={{width:"15%"}}/><col style={{width:"15%"}}/><col style={{width:"11%"}}/><col style={{width:"11%"}}/><col style={{width:"14%"}}/></colgroup><thead><tr><th><div className="disk-explorer__name-heading">{sortButton("name","名称 / 层级")}<ParentDirectoryButton parent={current.parent} onNavigate={navigate} disabled={navigating} onRootBack={onRootBack}/></div></th><th>{sortButton("size",basis==="allocated"?"实际占用":"文件大小")}</th><th>{sortButton("percent","占上一层")}</th><th>{sortButton("files","文件数")}</th><th>子目录</th><th>状态</th></tr></thead><tbody>{rows(page)}</tbody></table></div>{!page.entries.length&&<p className="table-empty">{filter?"没有匹配的子目录。":"该目录没有子目录；本层文件已计入上方汇总。"}</p>}{pager(page)}</>}
+    {pathMenu.content}
     <p className="hint">{result.visited.toLocaleString()} 个已扫描条目 · {result.errors} 个读取问题 · {result.skipped_mounts} 个挂载边界 · {result.symlinks} 个符号链接 · {result.hardlinks} 个重复硬链接。{result.scope==="all_local"?"各本地文件系统分别扫描，绑定挂载去重；总览包含本轮实际读取的数据。":"指定目录不跨挂载点。"}硬链接只计一次；稀疏文件、共享块、压缩与快照可能使结果与磁盘总使用量不同。</p>
   </div>;
 }

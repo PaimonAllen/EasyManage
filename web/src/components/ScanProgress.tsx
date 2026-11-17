@@ -1,4 +1,4 @@
-import type {CSSProperties} from "react";
+import "./windowsBootDots.css";
 import type {SpaceScan} from "../api/diskSpace";
 
 export function ScanProgress({scan}:{scan:SpaceScan}){
@@ -11,6 +11,6 @@ export function ScanProgress({scan}:{scan:SpaceScan}){
   return <span className="disk-explorer__estimated-progress" title="按目录遍历位置估算；各子目录大小不同，百分比不代表精确剩余时间。">
     <progress value={percent} max={100} aria-label="扫描预计完成进度" aria-valuetext={scan.paused?"已暂停，"+label:label}/>
     <span className="disk-explorer__estimated-percent">{label}</span>
-    {running&&<span className={"disk-explorer__loading-dots"+(scan.paused?" disk-explorer__loading-dots--paused":"")} aria-hidden="true">{[0,1,2,3,4].map(dot=><i key={dot} style={{"--dot":dot} as CSSProperties}/>)}</span>}
+    {running&&<span className={"disk-explorer__loading-dots"+(scan.paused?" disk-explorer__loading-dots--paused":"")} aria-hidden="true">{[0,1,2,3,4].map(dot=><i key={dot}/>)}</span>}
   </span>;
 }

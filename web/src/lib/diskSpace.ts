@@ -4,7 +4,7 @@ export type SpaceSort="size"|"percent"|"name"|"files";
 export const excludedSpaceEntry=(entry:SpaceEntry)=>["mount_boundary","duplicate_mount","separate_filesystem"].includes(entry.issue??"");
 export function spaceDirectoryPath(ancestors:SpaceEntry[]):string {
   let path="";
-  for(const entry of ancestors)path=entry.scan_path??`${path}/${entry.name}`;
+  for(const entry of ancestors)path=entry.scan_path??(entry.parent===null?entry.name:`${path}/${entry.name}`);
   return path.replace(/\/{2,}/g,"/");
 }
 export function parentPercent(entry:SpaceEntry,nodes:SpaceEntry[],basis:SpaceBasis):number|null {

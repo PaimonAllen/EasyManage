@@ -1,3 +1,4 @@
+import {CheckboxLabel} from "./CheckboxLabel";
 import { useState } from "react";
 import { manageUser, type ManagedUser, type OperationTarget, type UserOperation } from "../api/client";
 import { accountState } from "../lib/accountStatus";
@@ -56,7 +57,7 @@ export function UserManagement({ targets }: { targets: OperationTarget[] }) {
       {(action === "create" || action === "update") && <>
         <label>显示名称<input value={displayName} onChange={(event) => setDisplayName(event.target.value)} maxLength={100} disabled={busy} /></label>
         {!windows&&<label>登录 Shell<select value={shell} onChange={(event) => setShell(event.target.value)} disabled={busy}><option value="">{action === "create" ? "默认 /bin/bash" : "保留原设置"}</option><option value="/bin/bash">/bin/bash</option><option value="/usr/bin/zsh">/usr/bin/zsh</option><option value="/usr/sbin/nologin">/usr/sbin/nologin</option></select></label>}
-        {action === "update" && <label className="checkbox-label"><input type="checkbox" checked={changeGroups} onChange={(event) => setChangeGroups(event.target.checked)} disabled={busy} /> 修改辅助组</label>}
+        {action === "update" && <CheckboxLabel className="checkbox-label" checked={changeGroups} onChange={(event) => setChangeGroups(event.target.checked)} disabled={busy}> 修改辅助组</CheckboxLabel>}
         {(action === "create" || changeGroups) && <label>辅助组（逗号分隔）<input value={groupsText} onChange={(event) => setGroupsText(event.target.value)} placeholder="lab-users,gpu-users" disabled={busy} /></label>}
       </>}
       {action !== "list" && <label>再次输入目标账户名确认<input required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} disabled={busy} /></label>}

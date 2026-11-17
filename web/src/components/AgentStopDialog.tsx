@@ -1,3 +1,4 @@
+import {CheckboxLabel} from "./CheckboxLabel";
 import {useEffect,useRef,useState} from "react";
 import {stopMachineAgent,type ManagedMachine,type AdminAuthentication} from "../api/client";
 import {AdminCredentialFields,useAdminCredentials} from "./AdminCredentials";
@@ -51,10 +52,10 @@ export function AgentStopDialog({machine,onClose,onStopped}:{machine:ManagedMach
     <p className="hint">“暂停监控”保留轻量心跳，可直接恢复；本操作会停止 Agent 服务。平台与其他机器继续运行。</p>
     {full?<AdminCredentialFields platform={machine.platform} auth={auth} disabled={busy}/>:<>
       <p>原 SSH 账户：{machine.username}@{machine.host}:{machine.port} · Basic，不调用 sudo</p>
-      {machine.saved_credentials_usable&&<label className="machine-confirm"><input type="checkbox" checked={saved} disabled={busy} onChange={event=>{clear();setSaved(event.target.checked);}}/>使用平台已加密保存的 SSH 凭据</label>}
+      {machine.saved_credentials_usable&&<CheckboxLabel className="machine-confirm" checked={saved} disabled={busy} onChange={event=>{clear();setSaved(event.target.checked);}}>使用平台已加密保存的 SSH 凭据</CheckboxLabel>}
       {!saved&&<SshAuthenticationFields method={method} onMethodChange={value=>{clear();setMethod(value);}} busy={busy} required passwordRef={password} keyRef={key} passphraseRef={passphrase}/>}
     </>}
-    <label className="machine-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}/>确认完全停止此 Agent；之后只能重新部署，不能用“恢复监控”拉起。</label>
+    <CheckboxLabel className="machine-confirm" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}>确认完全停止此 Agent；之后只能重新部署，不能用“恢复监控”拉起。</CheckboxLabel>
     {error&&<p className="form-error" role="alert">{error}</p>}
     <div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button type="submit" className="button button--danger" disabled={busy||!confirmed||full&&!auth.ready}>{busy?"正在停止…":"确认停止 Agent"}</button></div>
   </form></dialog>;

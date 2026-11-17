@@ -1,4 +1,5 @@
-export interface ProxyMonitoringSettings {enabled:boolean;local_enabled:boolean;revision:number;global_epoch:number;local_epoch:number}
+export interface ProxyMonitoringSettings {enabled:boolean;local_enabled:boolean;default_enabled?:boolean;revision:number;global_epoch:number;local_epoch:number}
+export interface ProxyMonitoringUpdate {monitoring:ProxyMonitoringSettings;profiles:{id:string;enabled:boolean}[];message:string}
 export interface ProxyProfile {id:string;name:string;source:string;original_filename?:string|null;duplicate_count?:number;revision:number;enabled:boolean;warnings:string[];node_count:number;last_check:string|null}
 export interface ReputationProvider {id:string;name:string;url:string;api:boolean;direction:string}
 export interface ProxyProbeSite {name:string;url:string;expected:string}
@@ -34,7 +35,7 @@ export async function fetchProxyDetails(ids:string[],signal:AbortSignal){
 export const importProxyProfile=(input:{name:string;filename?:string;yaml?:string;source_id?:string;replace_id?:string;expected_revision?:number;enable:boolean},signal?:AbortSignal)=>request<{id:string;message:string}>("/profiles",signal,"POST",input);
 export const renameProxyProfile=(profile:ProxyProfile,name:string,signal?:AbortSignal)=>request<{message:string}>(`/profiles/${profile.id}/name`,signal,"PUT",{name,expected_name:profile.name,expected_revision:profile.revision});
 export const deleteProxyProfile=(profile:ProxyProfile,confirmation:string,signal?:AbortSignal)=>request<{id:string;message:string}>(`/profiles/${profile.id}`,signal,"DELETE",{expected_name:profile.name,expected_revision:profile.revision,confirmation});
-export const enableProxyProfile=(profile:ProxyProfile,enabled:boolean,signal?:AbortSignal)=>request<{message:string}>(`/profiles/${profile.id}`,signal,"PUT",{enabled,expected_revision:profile.revision,expected_enabled:profile.enabled});
+export const enableProxyProfile=(profile:ProxyProfile,enabled:boolean,settings:ProxyMonitoringSettings,signal?:AbortSignal)=>request<ProxyMonitoringUpdate>(`/profiles/${profile.id}`,signal,"PUT",{enabled,expected_revision:profile.revision,expected_enabled:profile.enabled,expected_monitoring_revision:settings.revision});
 export const scoreProxyNodes=(profile:string,nodeIds:string[],signal?:AbortSignal)=>request<{job_id:string}>(`/profiles/${profile}/score`,signal,"POST",{node_ids:nodeIds});
 export const fetchReputationJob=(id:string,signal?:AbortSignal)=>request<ReputationJob>(`/jobs/${id}`,signal);
 export const saveManualReputation=(node:ProxyLabNode,provider:string,input:{ip:string;raw_score:number;direction:string;observed_at:string},signal?:AbortSignal)=>request<{message:string}>(`/nodes/${node.id}/scores/${provider}`,signal,"PUT",{...input,expected_revision:node.revision});
@@ -53,5 +54,5 @@ export const fetchLocalNetwork=(signal:AbortSignal)=>request<LocalNetworkData>("
 export const fetchLocalNetworkHistory=(node:string,days:number,signal:AbortSignal)=>request<ProxyHistoryData>(`/local/history?${new URLSearchParams({days:String(days),...(node?{node}:{})})}`,signal);
 export const fetchLocalNetworkLogs=(node:string,days:number,before:string|null,signal:AbortSignal)=>request<ProxyHistoryLogs>(`/local/logs?${new URLSearchParams({node,days:String(days),limit:"50",...(before?{before}:{})})}`,AbortSignal.any([signal,AbortSignal.timeout(15_000)]));
 
-export const setProxyMonitoring=(settings:ProxyMonitoringSettings,enabled:boolean)=>request<{monitoring:ProxyMonitoringSettings;message:string}>("/monitoring",undefined,"PUT",{enabled,expected_revision:settings.revision,confirmed:true});
-export const setLocalNetworkMonitoring=(settings:ProxyMonitoringSettings,enabled:boolean)=>request<{monitoring:ProxyMonitoringSettings;message:string}>("/local/monitoring",undefined,"PUT",{enabled,expected_revision:settings.revision});
+export const setProxyMonitoring=(settings:ProxyMonitoringSettings,enabled:boolean)=>request<ProxyMonitoringUpdate>("/monitoring",undefined,"PUT",{enabled,expected_revision:settings.revision,confirmed:true});
+export const setLocalNetworkMonitoring=(settings:ProxyMonitoringSettings,enabled:boolean)=>request<ProxyMonitoringUpdate>("/local/monitoring",undefined,"PUT",{enabled,expected_revision:settings.revision});

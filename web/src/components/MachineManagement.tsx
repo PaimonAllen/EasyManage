@@ -1,3 +1,4 @@
+import {CheckboxLabel} from "./CheckboxLabel";
 import {canDeployPlatform} from "../lib/hostPlatform";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { addMachine, changeMachine, fetchMachineJob, fetchMachines, probeMachine, manageMachineSsh, redeployMachine, setMachineMonitoring } from "../api/client";
@@ -165,10 +166,10 @@ export function RedeployMachineDialog({machine,onClose,onStarted}:{machine:Manag
     <p className="hint">支持离线节点覆盖修复，也支持已卸载后重装。核验属于同一机器 ID 后，备份并覆盖程序、配置和服务，仅重启本 Agent；保留原 SQLite 身份、待上报数据、采集设置和平台历史，不删除数据库、不重启机器。其他机器 ID 或 Basic / Full 冲突仍会拒绝覆盖。连接凭据会重新签发，原机器 ID 不变。</p>
     <AgentConnectionSettings url={url} busy={busy} onChange={setUrl} mode={connectionMode} onModeChange={setConnectionMode}/>
     {useSeparateAdmin&&<><p className="hint">普通用户 SSH 用于原账户的文件传输；管理员授权用于恢复 Full 系统服务，可使用不同管理员账户。</p><AdminCredentialFields platform={machine.platform} auth={admin} disabled={busy}/></>}
-    {machine.saved_credentials_usable&&<label className="machine-confirm"><input type="checkbox" checked={useSaved} disabled={busy} onChange={event=>{clear();setUseSaved(event.target.checked);}}/>使用平台已加密保存的 SSH 凭据</label>}
+    {machine.saved_credentials_usable&&<CheckboxLabel className="machine-confirm" checked={useSaved} disabled={busy} onChange={event=>{clear();setUseSaved(event.target.checked);}}>使用平台已加密保存的 SSH 凭据</CheckboxLabel>}
     {!useSaved&&<SshAuthenticationFields method={method} onMethodChange={value=>{clear();setMethod(value);}} busy={busy} required passwordRef={password} keyRef={key} passphraseRef={phrase}/>}
     {!useSaved&&!useSeparateAdmin&&machine.platform!=="windows"&&machine.deployment_mode==="full"&&machine.username!=="root"&&<label>sudo 密码（如需）<input ref={sudo} type="password" autoComplete="off" maxLength={1024} disabled={busy}/><small>密码登录时留空复用 SSH 密码；私钥登录可单独提供 sudo 密码。</small></label>}
-    <label className="machine-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}/>确认按以上原机器 ID 覆盖修复并重启 Agent；保留历史和本地数据库，不新增机器。</label>
+    <CheckboxLabel className="machine-confirm" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}>确认按以上原机器 ID 覆盖修复并重启 Agent；保留历史和本地数据库，不新增机器。</CheckboxLabel>
     <p className="hint">凭据仅以密文保存在平台，不回传明文、不写日志；复用可信 SSH，最多 3 条长连接。任务进度和日志会显示在机器管理中。</p>
     {error&&<p className="form-error" role="alert">{error}</p>}
     <div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button className="button" disabled={busy||!confirmed||useSeparateAdmin&&!admin.ready}>{busy?"提交中…":"确认重新部署"}</button></div>
@@ -242,7 +243,7 @@ function AddAgentMachineDialog({onClose,onStarted,onKindChange,agentAvailable,pl
     <SshAuthenticationFields method={authMethod} onMethodChange={method=>{clearInputs();setAuthMethod(method);}} busy={busy} required={!!fingerprint}
       passwordRef={passwordInput} keyRef={keyInput} passphraseRef={passphraseInput}/>
     {fingerprint&&<><div className="notice"><strong>SSH 主机指纹</strong><code className="block">{fingerprint}</code><p>请在目标机核对对应主机公钥的 ssh-keygen -lf 输出；首次连接不等于可信。</p></div>
-      <label className="machine-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}/>我已核验指纹，确认此目标可安装并启动{deploymentMode==="full"?"管理员 Full 系统服务":"普通用户 Basic Agent"}</label>
+      <CheckboxLabel className="machine-confirm" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}>我已核验指纹，确认此目标可安装并启动{deploymentMode==="full"?"管理员 Full 系统服务":"普通用户 Basic Agent"}</CheckboxLabel>
     </>}
     <p className="hint">确认指纹前不发送鉴权凭据。验证成功后，SSH 密码、私钥及口令使用平台专用主密钥加密保存，不回传浏览器、不写入日志；平台重启后可恢复已启用的 SSH 长连接。请确保平台证书可信。</p>
     {error&&<p className="form-error" role="alert">{error}</p>}
@@ -341,11 +342,11 @@ export function MachineSshDialog({machine,onClose,onDone}:{machine:ManagedMachin
     <p>{machine.username}@{machine.host}:{machine.port} · {sshLabel(machine.ssh_transport?.status)} · 监控/管理 {machine.ssh_transport?.connections??0}/3 · 扫描 {machine.ssh_transport?.scan_connections??0}/{machine.ssh_transport?.scan_limit??10} 条连接</p>
     <label>操作<select value={action} disabled={busy} onChange={event=>{setAction(event.target.value as typeof action);clear();setConfirmed(false);}}><option value="connect">建立 / 重连 SSH 长连接并切换上报（会重启 Agent）</option><option value="disconnect">断开并暂停自动恢复（保留加密凭据）</option><option value="forget">断开并删除平台保存的凭据</option></select></label>
     <p className="hint">复用已核验主机密钥及原机器 ID，不重装、不降权、不删除 SQLite。平台重启后自动恢复此前启用的连接；手动断开不会自动恢复。</p>
-    {savedUsable&&<label className="machine-confirm"><input type="checkbox" checked={useSaved} disabled={busy} onChange={event=>{clear();setUseSaved(event.target.checked);}}/>使用平台已加密保存的 SSH 凭据（无需重复输入）</label>}
+    {savedUsable&&<CheckboxLabel className="machine-confirm" checked={useSaved} disabled={busy} onChange={event=>{clear();setUseSaved(event.target.checked);}}>使用平台已加密保存的 SSH 凭据（无需重复输入）</CheckboxLabel>}
     {!useSaved&&<SshAuthenticationFields method={method} onMethodChange={value=>{clear();setMethod(value);}} busy={busy} required passwordRef={password} keyRef={key} passphraseRef={phrase}/>}
     {!useSaved&&action==="connect"&&machine.platform!=="windows"&&machine.username!=="root"&&<label>已有 Full 服务的 sudo 密码（如需）<input ref={sudo} type="password" autoComplete="off" disabled={busy} maxLength={1024}/><small>Basic 留空；已有 Full 使用密码鉴权时留空复用 SSH 密码，密钥鉴权时可单独填写并加密保存。</small></label>}
     <p className="notice">凭据以 AES-256-GCM 加密保存在平台私有保险库，不返回明文。断线每 60 秒重试，最多 3 次；失败后停止，可手动重连。监控通常占用 2 条、最多 3 条监控/管理 SSH 连接；按需扫描另用最多 10 条短连接。需允许回环端口转发。新浏览器需验证一次 SSH。</p>
-    <label className="machine-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}/>确认操作此机器；断开后经隧道上报会暂停，安装及身份仍保留。</label>
+    <CheckboxLabel className="machine-confirm" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}>确认操作此机器；断开后经隧道上报会暂停，安装及身份仍保留。</CheckboxLabel>
     {error&&<p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button className="button" disabled={busy||!confirmed}>{busy?"处理中…":"确认"}</button></div>
   </form></dialog>;
 }
@@ -364,7 +365,7 @@ function ChangeMachineDialog({machine,action,onClose,onDone}:{machine:ManagedMac
     {action==="edit"?<><label>显示名称<input required value={name} maxLength={160} disabled={busy} onChange={event=>setName(event.target.value)}/></label><label>备注<textarea value={note} maxLength={2000} disabled={busy} onChange={event=>setNote(event.target.value)}/></label><p className="hint">编辑不改变 SSH 地址、机器身份或 Agent 权限；地址变更需要单独核验主机密钥。</p></>:<p className="hint">{action==="delete"?"仅从当前总览隐藏并停用上报凭据。历史指标、机器 ID、远端 Agent 服务和身份文件全部保留，不卸载服务。":"恢复原 ID 与上报凭据，不重新安装、不重建身份；后续状态以 Agent 心跳为准。"}</p>}
     <label>鉴权目标<select value={scope} disabled={busy} onChange={event=>{setScope(event.target.value as typeof scope);setUsername(event.target.value==="target"?machine.username||"":"");}}><option value="target">此机器 SSH（登记用户或管理员）</option><option value="platform_admin">平台本机管理员 SSH（目标离线时可用）</option></select></label>
     <label>SSH 用户名<input required autoComplete="off" value={username} disabled={busy} onChange={event=>setUsername(event.target.value)}/></label><label>密码<input required type="password" autoComplete="off" value={password} disabled={busy} onChange={event=>setPassword(event.target.value)}/></label>
-    <label className="machine-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}/>确认操作机器 ID：<code>{machine.node_id}</code></label>
+    <CheckboxLabel className="machine-confirm" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}>确认操作机器 ID：<code>{machine.node_id}</code></CheckboxLabel>
     {error&&<p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button className="button" disabled={busy||!confirmed}>{busy?"处理中…":"确认"}</button></div>
   </form></dialog>;
 }

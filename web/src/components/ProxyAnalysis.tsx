@@ -1,3 +1,4 @@
+import {CheckboxLabel} from "./CheckboxLabel";
 import {lazy,Suspense,memo,useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {fetchProxyLab,fetchProxyDetails,fetchProxySources,importProxyProfile,renameProxyProfile,deleteProxyProfile,scoreProxyNodes,fetchReputationJob,saveManualReputation,
   LOCAL_NETWORK_PROFILE,type ProxyProbeSite,type ProxyLabStatus,type ProxyLabDetail,type ProxyLabNode,type ProxyProfile,type ReputationProvider,type ReputationJob,type LocalProxySource} from "../api/proxyLab";
@@ -6,12 +7,13 @@ import {formatDate} from "../lib/format";
 import "./proxyAnalysis.css";
 import ProxyMonitoring,{type MonitoringChange} from "./ProxyMonitoring";
 import {sameNameProfiles} from "../lib/proxyImport";
+import {monitoringSummary} from "../lib/proxyMonitoring";
 
 const FOCUS=[{id:"US",name:"美国",flag:"🇺🇸"},{id:"JP",name:"日本",flag:"🇯🇵"},{id:"SG",name:"新加坡",flag:"🇸🇬"},{id:"TW",name:"台湾",flag:"🇹🇼"}];
 const ALL_PROFILES="all-profiles";
 const LocalNetworkPanel=lazy(()=>import("./LocalNetworkPanel"));
 export function ProxyScopeSelect({value,profiles,onChange,paused=false}:{value:string;profiles:ProxyProfile[];onChange:(value:string)=>void;paused?:boolean}){
-  return <label>检测范围<select value={value}onChange={e=>onChange(e.target.value)}><option value="">请选择配置</option><option value={LOCAL_NETWORK_PROFILE}>本机网络检测 · 20 个网站</option><option value={ALL_PROFILES}>所有配置 · 所有节点</option>{profiles.map(p=><option key={p.id}value={p.id}>{p.name} · {p.node_count} 节点{p.enabled?(paused?" · 已启用 · 总暂停":" · 已启用检测"):" · 已暂停"}{(p.duplicate_count??1)>1?" · 内容重复":""}</option>)}</select></label>;
+  return <label>检测范围<select value={value}onChange={e=>onChange(e.target.value)}><option value="">请选择配置</option><option value={LOCAL_NETWORK_PROFILE}>本机网络检测 · 20 个网站</option><option value={ALL_PROFILES}>所有配置 · 所有节点</option>{profiles.map(p=><option key={p.id}value={p.id}>{p.name} · {p.node_count} 节点{p.enabled&&!paused?" · 已启用检测":" · 已关闭检测"}{(p.duplicate_count??1)>1?" · 内容重复":""}</option>)}</select></label>;
 }
 type ViewedNode=ProxyLabNode&{profileId:string;profileName:string;profileEnabled:boolean;windowStart:string};
 const err=(e:unknown)=>e instanceof Error?e.message:"平台代理分析暂不可用";
@@ -83,7 +85,7 @@ export default function ProxyAnalysis(){
   const refresh=useCallback(()=>setRevision(r=>r+1),[]);
   useEffect(()=>{
     const controller=new AbortController();let pending=false;
-    const load=async()=>{if(pending||document.hidden)return;pending=true;try{const value=await fetchProxyLab(AbortSignal.any([controller.signal,AbortSignal.timeout(12_000)]));if(!controller.signal.aborted)setStatus(value);}catch(e){if(!controller.signal.aborted)setError(err(e));}finally{pending=false;}};
+    const load=async()=>{if(pending||document.hidden)return;pending=true;try{const value=await fetchProxyLab(AbortSignal.any([controller.signal,AbortSignal.timeout(12_000)]));if(!controller.signal.aborted)setStatus(previous=>(previous?.monitoring?.revision??-1)>(value.monitoring?.revision??-1)?previous:value);}catch(e){if(!controller.signal.aborted)setError(err(e));}finally{pending=false;}};
     void load();const timer=window.setInterval(()=>void load(),30_000);document.addEventListener("visibilitychange",load);
     return()=>{controller.abort();window.clearInterval(timer);document.removeEventListener("visibilitychange",load);};
   },[revision]);
@@ -134,7 +136,11 @@ export default function ProxyAnalysis(){
     return comparison||a.name.localeCompare(b.name)||a.profileName.localeCompare(b.profileName)||a.id.localeCompare(b.id);
   }),[viewedNodes,search,order,showAll,chartMode]);
   function monitoringChanged(change:MonitoringChange){
-    setStatus(previous=>previous?{...previous,...(change.monitoring?{monitoring:change.monitoring}:{}),profiles:change.profile?previous.profiles.map(p=>p.id===change.profile!.id?{...p,enabled:change.profile!.enabled}:p):previous.profiles}:previous);refresh();
+    setStatus(previous=>{
+      if(!previous||change.monitoring.revision<(previous.monitoring?.revision??-1))return previous;
+      const enabled=new Map(change.profiles.map(profile=>[profile.id,profile.enabled]));
+      return {...previous,monitoring:change.monitoring,profiles:previous.profiles.map(profile=>enabled.has(profile.id)?{...profile,enabled:enabled.get(profile.id)!}:profile)};
+    });refresh();
   }
   const controls=<ProxyMonitoring status={status}profile={profile}local={selected===LOCAL_NETWORK_PROFILE}onChanged={monitoringChanged}/>;
   const disabled=busy||Boolean(jobId)||Boolean(status?.score_busy)||status?.monitoring?.enabled===false;
@@ -142,7 +148,7 @@ export default function ProxyAnalysis(){
     const checkingAt=pendingAvailabilitySlot(status?.round,series.last_check,Boolean(status?.checking&&status.monitoring?.enabled!==false&&node.profileEnabled&&!node.unsupported&&checkingProfiles.some(p=>p.id===node.profileId)&&!(chartMode==="node_link"&&series.latest?.state==="unsupported")));
     const region=FOCUS.find(r=>r.id===location.region)?.name??(location.region==="OTHER"?"其他地区":location.region);
     return <div className="proxy-lab-node" key={node.id}>
-      <div className="proxy-lab-node__heading"><label><input type="checkbox" checked={chosen.includes(node.id)} disabled={disabled} onChange={()=>choose(node.id)}/><strong>{node.name}</strong><span className="proxy-node-profile">所属配置：{node.profileName}{status?.monitoring?.enabled===false?" · 总开关暂停":node.profileEnabled?"":" · 已暂停"}</span></label>
+      <div className="proxy-lab-node__heading"><CheckboxLabel checked={chosen.includes(node.id)} disabled={disabled} onChange={()=>choose(node.id)}><strong>{node.name}</strong><span className="proxy-node-profile">所属配置：{node.profileName}{status?.monitoring?.enabled===false?" · 总开关暂停":node.profileEnabled?"":" · 已暂停"}</span></CheckboxLabel>
         <div className="proxy-lab-node__actions"><span className="muted">{node.protocol.toUpperCase()} · {!groupByRegion&&`${region} · `}{location.verified?"出口地区已核验":"地区按名称推断"}</span><button className="button button--small" disabled={disabled||!status?.core_available} onClick={()=>void score([node.id])}>检测 IP 评分</button><a className="button button--small button--secondary" href={`/proxy-history?profile=${encodeURIComponent(node.profileId)}&node=${encodeURIComponent(node.id)}&days=7`} target="_blank" rel="noopener noreferrer">测试历史 ↗</a><button className="button button--small button--secondary" onClick={()=>setManual(node)}>来源 / 录入</button></div>
       </div>
       <div className="proxy-lab-node__metrics"><span>{chartMode==="https"?"HTTPS 网站":"平台 → 节点"} · {series.availability_percent===null?"可用率 —":`可用率 ${series.availability_percent.toFixed(1)}%`}<small> · 覆盖 {series.coverage_percent.toFixed(1)}% · {series.observed_samples}/{series.expected_samples} 次</small></span>
@@ -173,7 +179,7 @@ export default function ProxyAnalysis(){
         <button className="button button--small button--secondary" onClick={refresh}>刷新状态</button>
         {chosen.length>0&&<button className="button button--small" disabled={disabled||!status?.core_available} onClick={()=>void score(chosen)}>手动评分所选 {chosen.length} 个节点</button>}
       </div>
-      <p className="hint">后台检测：{status?.monitoring?.enabled===false?"总开关已关闭 · ":""}{enabledProfiles.length} / {status?.profiles.length??0} 份配置已启用检测
+      <p className="hint">后台检测：{monitoringSummary(status).label} · {enabledProfiles.length} / {status?.profiles.length??0} 份配置已启用检测
         {status?.checking?` · 同时检测 ${checkingProfiles.length} 份配置 · 已完成 ${status.round?.completed_nodes??0}/${status.round?.expected_nodes??0} 个节点`:status?.round?.started_at?` · 本批完成 ${status.round.completed_nodes}/${status.round.expected_nodes} 个节点${status.round.duration_ms!=null?` · ${(status.round.duration_ms/1000).toFixed(1)} 秒`:""}`:" · 等待下一个三分钟检查周期"}
         {status?.round?.started_at&&status.round.saved_nodes!=null?` · 已保存 ${status.round.saved_nodes}/${status.round.expected_nodes}`:""}
         {status?.round?.timed_out_nodes?` · 超时 ${status.round.timed_out_nodes} 个（已记录未确认）`:""}
@@ -218,7 +224,7 @@ export function ProxyImportReplacement({name,profiles,checked,disabled,onChange}
   if(matches.length===0)return null;
   if(matches.length>1)return <p className="form-error">存在多份同名配置，请先重命名区分后再覆盖。</p>;
   const target=matches[0];
-  return <label className="machine-confirm"><input type="checkbox"checked={checked}disabled={disabled}onChange={e=>onChange(e.target.checked)}/>覆盖同名配置“{target.name}”的内容，保留节点身份和历史</label>;
+  return <CheckboxLabel className="machine-confirm" checked={checked}disabled={disabled}onChange={e=>onChange(e.target.checked)}>覆盖同名配置“{target.name}”的内容，保留节点身份和历史</CheckboxLabel>;
 }
 function ImportProfile({profiles,onClose,onImported}:{profiles:ProxyProfile[];onClose:()=>void;onImported:(id:string)=>void}){
   const dialog=useRef<HTMLDialogElement>(null);const file=useRef<HTMLInputElement>(null);const [mode,setMode]=useState("local");const [sources,setSources]=useState<LocalProxySource[]>([]);const [source,setSource]=useState("");const [name,setName]=useState("");const [customName,setCustomName]=useState(false);const [replace,setReplace]=useState(false);const [busy,setBusy]=useState(false);const [error,setError]=useState("");
@@ -239,7 +245,7 @@ function ImportProfile({profiles,onClose,onImported}:{profiles:ProxyProfile[];on
     <label>显示名称<input value={name}maxLength={128}required disabled={busy}onChange={e=>{setName(e.target.value);setCustomName(Boolean(e.target.value));setReplace(false);}}/></label>
     <ProxyImportReplacement name={name}profiles={profiles}checked={replace}disabled={busy}onChange={setReplace}/>
     <p className="hint">按显示名称匹配；不同名称作为新配置导入。同名时需明确勾选覆盖，保留原配置身份和历史。</p>
-    <p className="hint">导入后按检测总开关状态加入后台检测；完全相同的内容会复用已有配置，不重复创建。</p>
+    <p className="hint">新配置继承最近一次“全部开启 / 全部关闭”的选择；覆盖配置保留本配置开关。完全相同的内容会复用已有配置，不重复创建。</p>
     <p className="hint">仅平台执行。凭据加密保存，不回显 YAML 正文；不导入规则、DNS、TUN、控制端口或自动订阅。IP 评分仍需另外手动点击。最多 256 节点；YAML 锚点请先展开。</p>
     {error&&<p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button className="button"disabled={busy||!name.trim()||matches.length>1||Boolean(target&&!replace)}>{busy?"分析并加密保存中…":replace&&target?"确认覆盖同名配置":"分析并导入"}</button></div>
   </form></dialog>;

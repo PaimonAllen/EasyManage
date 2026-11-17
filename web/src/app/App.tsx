@@ -20,6 +20,8 @@ import { Users } from "../pages/Users";
 import type { NodeSummary } from "../types/monitoring";
 import { pageRefreshLabel, pageRefreshSeconds } from "../lib/pageRefresh";
 
+const Toolbox = lazy(() => import("../pages/Toolbox"));
+const SuperTransfer = lazy(() => import("../pages/SuperTransfer"));
 const Operations = lazy(() => import("../pages/Operations"));
 const GpuComparison = lazy(() => import("../pages/GpuComparison"));
 type Theme = "dark" | "light";
@@ -52,10 +54,12 @@ const pages = [
   { id: "programming-environment", label: "编程环境" },
   { id: "gpu-comparison", label: "GPU 性能对比" },
   { id: "agent-management", label: "Agent 管理" },
+  { id: "toolbox", label: "工具箱" },
 ] as const;
 
 function currentPage() {
-  const hash = window.location.hash.replace(/^#\/?/, "");
+  const hash = window.location.hash.replace(/^#\/?/, "").split("?")[0];
+  if (hash === "super-transfer") return hash;
   if (hash === "agent-updates") return "agent-management";
   return pages.some((page) => page.id === hash) ? hash : "overview";
 }
@@ -65,7 +69,7 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(savedTheme);
   const documentPage = page === "gpu-comparison";
   const needsTargets = ["overview", "operations", "agent-management"].includes(page);
-  const needsFleet = page !== "platform-health" && page !== "gitea" && !documentPage;
+  const needsFleet = !["toolbox", "super-transfer"].includes(page) && page !== "platform-health" && page !== "gitea" && !documentPage;
   const seconds = pageRefreshSeconds(page);
   const refreshLabel = pageRefreshLabel(page);
   const fleet = useFleet(seconds == null ? null : seconds * 1000, needsFleet, page === "software");
@@ -214,7 +218,7 @@ export function App() {
             <a
               key={item.id}
               href={`#/${item.id}`}
-              aria-current={page === item.id ? "page" : undefined}
+              aria-current={page === item.id || (page === "super-transfer" && item.id === "toolbox") ? "page" : undefined}
             >
               {item.label}
             </a>
@@ -259,6 +263,8 @@ export function App() {
         {page === "ai-tools" && <AiTools nodes={nodes} />}
         {page === "programming-environment" && <ProgrammingEnvironment nodes={nodes} />}
         {documentPage && <Suspense fallback={<div className="loading">正在载入 GPU 文档…</div>}><GpuComparison onDirtyChange={setDocumentDirty} /></Suspense>}
+        {page === "toolbox" && <Suspense fallback={<div className="loading">正在载入工具箱…</div>}><Toolbox /></Suspense>}
+        {page === "super-transfer" && <Suspense fallback={<div className="loading">正在载入超级传输…</div>}><SuperTransfer /></Suspense>}
         {page === "agent-management" && <AgentManagement nodes={nodes} targets={targets} onRefresh={() => void fleet.refresh()} onElevate={setElevating} />}
         {page === "operations" && (
           <Suspense fallback={<div className="loading">正在载入终端…</div>}>

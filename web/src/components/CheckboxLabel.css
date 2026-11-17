@@ -1,0 +1,5 @@
+label.checkbox-choice,.credentials-dialog label.checkbox-choice,.admin-form label.checkbox-choice,.proxy-lab-node__heading label.checkbox-choice{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;column-gap:10px;row-gap:0;min-width:0;max-width:100%;line-height:1.6;cursor:pointer}
+label.checkbox-choice>input[type="checkbox"]{box-sizing:border-box;width:16px;min-width:16px;max-width:16px;height:16px;padding:0;margin:3px 0 0;flex:none;accent-color:var(--cyan)}
+.checkbox-choice__text{min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.checkbox-choice__text code{white-space:normal;overflow-wrap:anywhere}
+label.checkbox-choice:has(>input:disabled){cursor:default}

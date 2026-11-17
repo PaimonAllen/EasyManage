@@ -5,6 +5,8 @@ const seconds: Record<string, number | null> = {
   storage: 60,
   network: 60,
   operations: null,
+  toolbox: null,
+  "super-transfer": null,
   security: 3600,
   permissions: 3600,
   "platform-health": 15,
@@ -22,7 +24,8 @@ export function pageRefreshSeconds(page: string): number | null {
 }
 
 export function pageRefreshLabel(page: string): string | null {
-  if (page === "operations") return null;
+  if (page === "super-transfer") return "传输实时更新 · 任务每 5 秒刷新";
+  if (page === "toolbox" || page === "operations") return null;
   if (page === "gpu-comparison") return "文档按需读取";
   if (page === "overview") return "总览实时指标每 1 秒刷新";
   if (page === "platform-health") return "健康 / 网络每 15 秒 · 统计每 1 分钟";

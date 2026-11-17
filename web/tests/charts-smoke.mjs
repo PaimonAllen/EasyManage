@@ -93,10 +93,10 @@ try {
   const monitorToggle=renderToStaticMarkup(React.createElement(monitoring.MonitoringSwitch,{label:'所有检测',enabled:true,onClick:()=>{}}));
   assert.ok(monitorToggle.includes('role="switch"')&&monitorToggle.includes('aria-checked="true"')&&monitorToggle.includes('所有检测：开'));
   const confirmation=renderToStaticMarkup(React.createElement(monitoring.MonitoringConfirmation,{enabled:false,busy:false,error:'',onConfirm:()=>{},onCancel:()=>{}}));
-  assert.ok(confirmation.includes('确认暂停所有检测？')&&confirmation.includes('本机 20 个网站')&&confirmation.includes('确认暂停所有检测')&&confirmation.includes('取消'));
+  assert.ok(confirmation.includes('确认关闭所有检测？')&&confirmation.includes('所有现有 YAML 配置和本机网站检测全部关闭')&&confirmation.includes('新上传的配置也默认关闭')&&confirmation.includes('确认关闭所有检测')&&confirmation.includes('取消'));
   const resumeConfirmation=renderToStaticMarkup(React.createElement(monitoring.MonitoringConfirmation,{enabled:true,busy:false,error:'',onConfirm:()=>{},onCancel:()=>{}}));
-  assert.ok(resumeConfirmation.includes('确认打开所有检测？')&&resumeConfirmation.includes('原来的开关选择'));
-  console.log('PASS network monitoring switches show saved state and require a separate confirmation for global pause and resume');
+  assert.ok(resumeConfirmation.includes('确认打开所有检测？')&&resumeConfirmation.includes('所有现有 YAML 配置和本机网站检测全部开启')&&resumeConfirmation.includes('新上传的配置也默认开启')&&resumeConfirmation.includes('部分开启检测'));
+  console.log('PASS network monitoring switches show saved state and confirm bulk changes to existing and future profiles');
   const sourceSelect=renderToStaticMarkup(React.createElement(proxyComponents.ProxyScopeSelect,{value:'local-network',profiles:[],onChange:()=>{}}));
   assert.ok(sourceSelect.includes('本机网络检测 · 20 个网站')&&sourceSelect.includes('所有配置 · 所有节点'));
   const localPanel=await server.ssrLoadModule('/src/components/LocalNetworkPanel.tsx');
@@ -215,9 +215,10 @@ try {
   assert.ok(!diskHtml.includes("<script>fixture</script>")&&diskHtml.includes("&lt;script&gt;"));
   console.log("PASS hierarchical disk usage, parent percentages, partial lower-bound notices, treemap and escaped filenames");
   const controls=renderToStaticMarkup(React.createElement(DiskSpaceExplorer,{nodes:[{id:'fixture',hostname:'fixture',online:true,metrics:null}]}));
-  assert.ok(controls.includes('全量快照模式')&&controls.includes('实时扫描模式')&&controls.includes('aria-pressed="true"'));
+  assert.ok(controls.includes('aria-label="磁盘空间扫描模式"')&&controls.includes('>全量快照</button>')&&controls.includes('>实时扫描</button>')&&controls.includes('>实时按用户扫描</button>'));
+  assert.equal((controls.match(/aria-pressed="true"/g)??[]).length,1);
   assert.equal((controls.match(/value="0" selected="">无限制/g)??[]).length,2);
-  assert.ok(controls.includes('关闭或 F5 刷新页面后任务继续')&&controls.includes('仅汇总目录大小、数量和层级'));
+  assert.ok(controls.includes('关闭或 F5 刷新页面后任务继续')&&controls.includes('仅保留目录或用户占用汇总'));
   assert.ok(controls.includes('扫描范围')&&controls.includes('全部本地磁盘')&&controls.includes('指定目录仅扫描所在文件系统'));
   assert.ok(controls.includes('<option value="disk">指定磁盘</option>'));
   const fullControls=renderToStaticMarkup(React.createElement(DiskSpaceExplorer,{nodes:[{id:'full-fixture',hostname:'fixture',online:true,metrics:{privilege:{mode:'full',uid:0,username:'root'}}}]}));

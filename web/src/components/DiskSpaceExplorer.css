@@ -64,14 +64,8 @@
 .disk-explorer__estimated-progress progress::-webkit-progress-value{background:var(--cyan);border-radius:999px;transition:width .3s ease}
 .disk-explorer__estimated-progress progress::-moz-progress-bar{background:var(--cyan);border-radius:999px}
 .disk-explorer__estimated-percent{min-width:7em;white-space:nowrap;font-variant-numeric:tabular-nums}
-.disk-explorer__loading-dots{position:relative;display:inline-block;flex:none;width:24px;height:24px;color:var(--cyan)}
-.disk-explorer__loading-dots i{position:absolute;inset:0;transform:rotate(calc(var(--dot)*36deg));animation:disk-scan-dots 2.4s cubic-bezier(.4,0,.3,1) infinite;animation-delay:calc(var(--dot)*-.13s)}
-.disk-explorer__loading-dots i::after{content:"";position:absolute;top:1px;left:10px;width:4px;height:4px;border-radius:50%;background:currentColor}
-.disk-explorer__loading-dots--paused i{animation-play-state:paused}
-@keyframes disk-scan-dots{0%{transform:rotate(-30deg);opacity:0}6%{opacity:1}65%{transform:rotate(330deg);opacity:1}85%,100%{transform:rotate(510deg);opacity:0}}
-@media(prefers-reduced-motion:reduce){.disk-explorer__loading-dots i{animation:none}.disk-explorer__estimated-progress progress::-webkit-progress-value{transition:none}}
+@media(prefers-reduced-motion:reduce){.disk-explorer__estimated-progress progress::-webkit-progress-value{transition:none}}
 
-.sensitive-scan__hash{display:block;overflow-wrap:anywhere;margin:10px 0}.sensitive-scan__confirm{display:flex!important;align-items:flex-start;gap:10px!important;margin:20px 0}.sensitive-scan__confirm input{flex:none;margin-top:3px}
 
 .disk-explorer{--space-bar-lightness:60%}
 :root[data-theme="light"] .disk-explorer{--space-bar-lightness:30%}
@@ -79,3 +73,13 @@
 .disk-explorer{--space-label-lightness:74%}
 :root[data-theme="light"] .disk-explorer{--space-label-lightness:27%}
 .disk-explorer__entry--group .disk-explorer__name,.disk-explorer__entry--group .disk-explorer__expand,.disk-explorer__entry--group .disk-explorer__manual-action{color:inherit}
+
+.disk-explorer__mode-row{display:flex;gap:20px;flex-wrap:wrap;align-items:center}
+.disk-explorer__mode:disabled{cursor:not-allowed;opacity:.5}
+.disk-explorer__user-disk{color:var(--muted);padding-left:30px;overflow-wrap:anywhere}
+
+.disk-explorer__path-menu{position:fixed;z-index:10000;width:280px;max-width:calc(100vw - 16px);padding:6px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);box-shadow:0 8px 28px #0006}
+.disk-explorer__path-menu button{display:block;width:100%;padding:9px 12px;border:0;border-radius:5px;text-align:left;background:transparent;color:var(--cyan);font:inherit;cursor:pointer}
+.disk-explorer__path-menu button:hover,.disk-explorer__path-menu button:focus-visible{background:color-mix(in srgb,var(--cyan) 12%,var(--surface));outline:2px solid var(--cyan)}
+.disk-explorer__path-menu code{display:block;padding:4px 12px;color:var(--muted);font-size:.75rem;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.disk-explorer__copy-status{position:fixed;z-index:10001;bottom:24px;right:24px;max-width:min(600px,calc(100vw - 48px));padding:12px 16px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--cyan);overflow-wrap:anywhere;box-shadow:0 8px 28px #0006}

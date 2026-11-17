@@ -49,3 +49,13 @@ test("live refresh updates values while preserving reading order; explicit new p
   assert.equal(stableSpacePage(original,{...next,offset:250}).entries,next.entries);
   assert.deepEqual(stableSpacePage(original,{...next,entries:[next.entries[0]]}).entries.map(n=>n.id),[3]);
 });
+
+test("absolute paths retain filesystem overrides, nested names and Windows drive roots",()=>{
+  const root=entry(0,null,"/",1),disk={...entry(1,0,"/data/disk with spaces",1),scan_path:"/data/disk with spaces"};
+  const nested=entry(2,1,"中文 name;$(literal)",1);
+  assert.equal(spaceDirectoryPath([root,disk,nested]),"/data/disk with spaces/中文 name;$(literal)");
+  assert.equal(entryPath(nested,[root,disk,nested]),"/data/disk with spaces/中文 name;$(literal)");
+  const win=entry(0,null,"C:/Users",1),home=entry(1,0,"Alice",1);
+  assert.equal(spaceDirectoryPath([win,home]),"C:/Users/Alice");
+  assert.equal(entryPath(home,[win,home]),"C:/Users/Alice");
+});

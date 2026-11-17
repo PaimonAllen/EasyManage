@@ -1,3 +1,4 @@
+import {CheckboxLabel} from "./CheckboxLabel";
 import { useEffect, useRef, useState } from "react";
 import { fetchPlatformUpdateStatus, updatePlatform, type PlatformUpdateStatus } from "../api/client";
 import { formatDate } from "../lib/format";
@@ -84,7 +85,7 @@ export function PlatformUpdateDialog({candidate, onClose}: {candidate: PlatformU
         <p className="form-error">平台将短暂离线。失败时回退平台文件，但已执行的数据库迁移不能自动回退。</p>
         <p className="hint">平台重启后会使用私有保险库中的加密凭据恢复已启用的 SSH 长连接；手动断开的连接不会自动恢复。</p>
         <AdminCredentialFields auth={auth} disabled={busy} />
-        <label className="machine-confirm"><input type="checkbox" disabled={busy} checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} /> 我已确认候选版本、数据库备份和短暂离线风险</label>
+        <CheckboxLabel className="machine-confirm" disabled={busy} checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)}> 我已确认候选版本、数据库备份和短暂离线风险</CheckboxLabel>
       </>}
       {message && <div className={`notice ${finished ? "notice--success" : ""}`} role="status">{message}</div>}
       {error && <p className="form-error" role="alert">{error}</p>}
