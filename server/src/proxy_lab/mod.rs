@@ -129,6 +129,7 @@ async fn sources() -> Json<Value> {
     }).collect::<Vec<_>>(),"scope":"platform_local_only"}))
 }
 async fn list(State(state): State<Lab>) -> ApiResult<Value> {
+    let _lock = state.shared.mutations.lock().await;
     let monitoring = monitoring::read(&state).await.map_err(db)?;
     let rows=sqlx::query("SELECT p.id,p.name,p.source,p.original_filename,p.revision,p.enabled,p.warnings,p.updated_at,COUNT(*) OVER(PARTITION BY p.content_hash) AS duplicate_count,(SELECT COUNT(*) FROM proxy_lab_nodes n WHERE n.profile_id=p.id AND n.active) AS nodes,(SELECT MAX(checked_at) FROM proxy_lab_rounds r WHERE r.profile_id=p.id) AS last_check FROM proxy_lab_profiles p ORDER BY p.created_at,p.id")
         .fetch_all(&state.shared.pool).await.map_err(db)?;
@@ -235,22 +236,26 @@ async fn import(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let controls = monitoring::locked(&mut tx).await.map_err(db)?;
+    let mut effective_enabled = controls.default_enabled && input.enable;
     // A selected UI profile is never enough to authorize replacement. Require
     // an exact configuration-name match under the same write lock as the update.
     let revision = if input.replace_id.is_some() {
-        let old =
-            sqlx::query("SELECT revision,name FROM proxy_lab_profiles WHERE id=$1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?
-                .ok_or_else(|| error(StatusCode::NOT_FOUND, "配置不存在"))?;
+        let old = sqlx::query(
+            "SELECT revision,name,enabled FROM proxy_lab_profiles WHERE id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "配置不存在"))?;
         if old.get::<String, _>("name") != name {
             return Err(error(
                 StatusCode::CONFLICT,
                 "只有同名配置才能覆盖；不同名称请作为新配置导入",
             ));
         }
+        effective_enabled = old.get::<bool, _>("enabled") && input.enable;
         let previous = old.get::<i64, _>("revision");
         if Some(previous) != input.expected_revision {
             return Err(error(StatusCode::CONFLICT, "配置已变化，请刷新后重新上传"));
@@ -295,7 +300,7 @@ async fn import(
         ));
     }
     sqlx::query("INSERT INTO proxy_lab_profiles(id,name,source,content_hash,revision,enabled,warnings,original_filename) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET source=EXCLUDED.source,content_hash=EXCLUDED.content_hash,revision=EXCLUDED.revision,enabled=EXCLUDED.enabled,warnings=EXCLUDED.warnings,original_filename=COALESCE(proxy_lab_profiles.original_filename,EXCLUDED.original_filename),updated_at=NOW()")
-        .bind(id).bind(&name).bind(source).bind(content_hash).bind(revision).bind(input.enable).bind(json!(analysis.warnings)).bind(filename).execute(&mut *tx).await.map_err(db)?;
+        .bind(id).bind(&name).bind(source).bind(content_hash).bind(revision).bind(effective_enabled).bind(json!(analysis.warnings)).bind(filename).execute(&mut *tx).await.map_err(db)?;
     sqlx::query("UPDATE proxy_lab_nodes SET active=FALSE WHERE profile_id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -332,10 +337,12 @@ async fn import(
         sqlx::query("INSERT INTO proxy_lab_nodes(id,profile_id,identity_hash,name,protocol,region,unsupported,definition,revision) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(profile_id,identity_hash) DO UPDATE SET name=EXCLUDED.name,protocol=EXCLUDED.protocol,region=EXCLUDED.region,unsupported=EXCLUDED.unsupported,definition=EXCLUDED.definition,revision=EXCLUDED.revision,active=TRUE")
             .bind(node_id).bind(id).bind(&node.identity).bind(&node.name).bind(&node.protocol).bind(&node.region).bind(&node.unsupported).bind(ciphertext).bind(revision).execute(&mut *tx).await.map_err(db)?;
     }
+    let controls = monitoring::reconcile(&mut tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     state.changed(id);
+    monitoring::apply(&state, controls);
     Ok(Json(
-        json!({"id":id,"name":name,"revision":revision,"node_count":analysis.nodes.len(),"warnings":analysis.warnings,"enabled":input.enable,"message":if input.replace_id.is_some(){"同名配置已覆盖；节点身份和历史保留"}else{"新配置已保存；启用后按总开关状态加入后台检测"}}),
+        json!({"id":id,"name":name,"revision":revision,"node_count":analysis.nodes.len(),"warnings":analysis.warnings,"enabled":effective_enabled,"monitoring":controls,"message":if input.replace_id.is_some(){"同名配置已覆盖；检测开关、节点身份和历史保留"}else if effective_enabled{"新配置已保存并开启检测"}else{"新配置已保存；继承最近一次全部关闭的选择，检测保持关闭"}}),
     ))
 }
 impl Lab {
@@ -407,6 +414,8 @@ struct Toggle {
     expected_revision: i64,
     #[serde(default)]
     expected_enabled: Option<bool>,
+    #[serde(default)]
+    expected_monitoring_revision: Option<i64>,
 }
 async fn enable(
     State(state): State<Lab>,
@@ -422,6 +431,16 @@ async fn enable(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let controls = monitoring::locked(&mut tx).await.map_err(db)?;
+    if input
+        .expected_monitoring_revision
+        .is_some_and(|revision| revision != controls.revision)
+    {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "检测开关已变化，请刷新状态后重试",
+        ));
+    }
     let row = sqlx::query("SELECT revision,enabled FROM proxy_lab_profiles WHERE id=$1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -444,10 +463,13 @@ async fn enable(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let controls = monitoring::reconcile(&mut tx).await.map_err(db)?;
+    let profiles = monitoring::choices(&mut tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     state.changed(id);
+    monitoring::apply(&state, controls);
     Ok(Json(
-        json!({"enabled":input.enabled,"message":if input.enabled{"本配置已加入后台并行检测；其他配置继续检测"}else{"仅暂停本配置检测，其他配置继续；所有历史保留"}}),
+        json!({"enabled":input.enabled,"monitoring":controls,"profiles":profiles,"message":if input.enabled{"本配置已开启检测，其他配置保持各自状态"}else{"本配置已关闭检测，其他配置保持各自状态；历史保留"}}),
     ))
 }
 #[derive(Deserialize)]
@@ -536,8 +558,10 @@ async fn remove(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let controls = monitoring::reconcile(&mut tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     state.changed(id);
+    monitoring::apply(&state, controls);
     Ok(Json(
         json!({"id":id,"message":"配置及其节点、检测历史和 IP 评分已删除；原 YAML 文件与实际代理服务不受影响"}),
     ))

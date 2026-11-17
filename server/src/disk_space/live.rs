@@ -23,7 +23,7 @@ impl LiveScan {
         let now = Instant::now();
         Self {
             node,
-            summary: json!({"id":id,"mode":request.mode,"scope":request.scope,
+            summary: json!({"id":id,"mode":request.mode,"scope":request.scope,"grouping":request.grouping,"owner_uid":request.owner_uid,
                 "storage":"realtime","root_path":request.path,"status":"running",
                 "started_at":Utc::now(),"finished_at":null,"progress":{},"message":""}),
             metadata: Value::Null,
@@ -109,7 +109,7 @@ impl LiveScan {
                 result["filesystem"] = json!("scanning");
                 result["nodes"] = json!([root]);
                 result["paged"] = json!(true);
-                result["detail_level"] = json!("directories");
+                result["detail_level"] = json!(if self.metadata["grouping"] == "users" { "users" } else { "directories" });
                 result["saved_directories"] = json!(self.directories.len());
                 value["result"] = result;
             }

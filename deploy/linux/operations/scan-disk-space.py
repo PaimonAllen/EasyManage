@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bounded read-only disk analysis. Invoked as fixed code, never from remote files.
 
-File metadata is aggregated in memory; only directory summaries leave the
-scanner. No per-file database or temporary files. No symlink following, file
+File metadata is aggregated in memory; only directory or inode-owner summaries
+leave the scanner. No per-file database or temporary files. No symlink following, file
 content, cleanup or shell execution. Stdout is batched NDJSON; stdin closes or
 receives x to cancel, p to pause or r to resume. Results are lower bounds when incomplete.
 """
@@ -129,13 +129,73 @@ def original_mount_path(path, table, entry):
     return os.path.normpath(base['path'].rstrip('/') + '/' + os.path.relpath(actual, base['root']))
 
 
+class OwnerSummary:
+    """A small virtual tree: machine -> inode owner -> local filesystem.
+
+    Ownership is taken from each inode, never inferred from its directory.
+    Only aggregate metadata leaves the scanner; file names are discarded.
+    """
+    def __init__(self, owner_uid=None):
+        self.owner_uid = owner_uid
+        self.nodes = []
+        self.owners = {}
+        self.disks = {}
+        self.target = None
+        self.root = self.new('/', None)
+        if owner_uid is not None:
+            self.owner(owner_uid)
+
+    def new(self, name, parent):
+        node = dict(id=len(self.nodes), parent=parent, name=name, kind='directory',
+                    allocated=0, apparent=0, files=0, directories=0, issue=None,
+                    incomplete=False, mtime=0, scan_path=None)
+        self.nodes.append(node)
+        return node
+
+    def owner(self, uid):
+        if uid not in self.owners:
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                name = 'unknown'
+            name = name.encode('utf-8', 'replace')[:160].decode('utf-8', 'ignore')
+            self.owners[uid] = self.new(f'{name} (UID {uid})', 0)
+        return self.owners[uid]
+
+    def account(self, metadata, kind, node):
+        if self.target is None or kind not in ('directory', 'file', 'symlink') or node['issue'] == 'hardlink':
+            return
+        uid = metadata.st_uid
+        if self.owner_uid is not None and uid != self.owner_uid:
+            return
+        owner = self.owner(uid)
+        key = (uid, self.target['id'])
+        if key not in self.disks:
+            self.disks[key] = self.new(self.target['path'], owner['id'])
+        for aggregate in (self.root, owner, self.disks[key]):
+            aggregate['allocated'] += max(0, metadata.st_blocks * 512)
+            aggregate['apparent'] += max(0, metadata.st_size)
+            aggregate['files'] += int(kind == 'file')
+            aggregate['directories'] += int(kind == 'directory')
+
+    def publish(self, emit, incomplete):
+        # One bounded frame per batch, even on hosts with many distinct UIDs.
+        for offset in range(0, len(self.nodes), 256):
+            emit({'type': 'entries', 'nodes': [dict(n, incomplete=incomplete) for n in self.nodes[offset:offset+256]]})
+
+
 def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
-         max_nodes=0, max_depth=MAX_DEPTH, allowed_fs=LOCAL_FS, stream=False, scope='directory', realtime=False, paused_duration=lambda: 0, enforce_scope=False, approved_sensitive=False):
+         max_nodes=0, max_depth=MAX_DEPTH, allowed_fs=LOCAL_FS, stream=False, scope='directory', realtime=False, paused_duration=lambda: 0, enforce_scope=False, approved_sensitive=False, grouping='directory', owner_uid=None):
     if not path.startswith('/') or '\x00' in path or len(path.encode()) > 2048 or '..' in path.split('/'):
         raise ValueError('invalid_path')
     path = os.path.normpath(path)
     if scope not in ('directory', 'all_local') or (scope == 'all_local' and path != '/'):
         raise ValueError('invalid_scope')
+    if grouping not in ('directory', 'users') or (grouping == 'users' and scope != 'all_local'):
+        raise ValueError('invalid_grouping')
+    if owner_uid is not None and (grouping != 'users' or type(owner_uid) is not int or not 0 <= owner_uid < 2**32-1):
+        raise ValueError('invalid_owner_uid')
+    owners = OwnerSummary(owner_uid) if grouping == 'users' else None
     table = mounts()
     containing = sorted((entry for entry in table if contains(entry['path'], path)),
                         key=lambda entry: len(entry['path']))
@@ -173,7 +233,7 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
             pending.clear()
 
     def publish(node):
-        if stream and node['kind'] == 'directory':
+        if stream and owners is None and node['kind'] == 'directory':
             pending[node['id']] = dict(node)
             if len(pending) >= 256:
                 flush()
@@ -191,7 +251,7 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
             reason = 'entry_limit'
             raise StopScan()
         if force or now - last_progress >= (1 if realtime else 2):
-            if realtime:
+            if realtime and owners is None:
                 # Active parents do not yet contain the unfinished child. Fold
                 # copies of the stack, never mutate traversal accumulators.
                 child = None
@@ -208,6 +268,8 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
                     partial['incomplete'] = True
                     publish(partial)
             flush()
+            if stream and owners is not None:
+                owners.publish(emit, True)
             emit({'type': 'progress', 'elapsed_seconds': round(now-started, 1), 'estimated_percent': round(min(99.9, completed_work*100), 3), **stats})
             last_progress = now
         if not counting and stats['visited'] and stats['visited'] % 64 == 0:
@@ -235,7 +297,7 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
             stats['symlinks'] += 1
         if kind == 'directory':
             directory_count += 1
-            if not stream:
+            if not stream and owners is None:
                 nodes.append(node)
         stats['visited'] += 1
         return node
@@ -266,6 +328,8 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
         nonlocal memory_reserve, completed_work
         finished = False
         active.append(node)
+        if owners is not None:
+            owners.account(os.fstat(fd), 'directory', node)
         publish(node)
         try:
             if depth >= max_depth:
@@ -317,8 +381,12 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
                                     skip_mount(child)
                                     continue
                                 if kind != 'directory':
+                                    if owners is not None:
+                                        owners.account(metadata, kind, child)
                                     continue
                                 if len(child_path.encode()) > 2048:
+                                    if owners is not None:
+                                        owners.account(metadata, kind, child)
                                     unavailable(child, 'path_limit')
                                     continue
                                 child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
@@ -330,6 +398,8 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
                                 else:
                                     walk(child_fd, child, child_path, depth+1, start+index*step, step)
                             except OSError as error:
+                                if owners is not None and child_fd is None:
+                                    owners.account(metadata, kind, child)
                                 unavailable(child, 'permission_denied' if error.errno in (errno.EACCES, errno.EPERM) else 'changed_or_denied')
                             finally:
                                 if child_fd is not None:
@@ -360,7 +430,7 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
     root = add(path, None, empty, 'directory')
     try:
         if stream:
-            emit({'type': 'metadata', 'root': path, 'scope': scope, 'uid': os.geteuid(), 'username': pwd.getpwuid(os.geteuid()).pw_name})
+            emit({'type': 'metadata', 'root': path, 'scope': scope, 'grouping': grouping, **({'owner_uid': owner_uid} if owner_uid is not None else {}), 'uid': os.geteuid(), 'username': pwd.getpwuid(os.geteuid()).pw_name})
             if realtime:
                 initial = dict(root, incomplete=True)
                 publish(initial)
@@ -376,6 +446,8 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
             targets = [dict(containing[-1], path=path)]
         for target_index, entry in enumerate(targets):
             checkpoint()
+            if owners is not None:
+                owners.target = entry
             node = add(entry['path'], root['id'], empty, 'directory') if scope == 'all_local' else root
             if scope == 'all_local':
                 node['scan_path'] = entry['path']
@@ -417,14 +489,22 @@ def scan(path, seconds=0, emit=lambda value: None, cancelled=lambda: False,
     seen.clear()
     publish(root)
     flush()
+    if owners is not None:
+        for summary in owners.nodes:
+            summary['incomplete'] = root['incomplete']
+        root = owners.root
+        nodes = owners.nodes
+        directory_count = len(nodes)
+        if stream:
+            owners.publish(emit, root['incomplete'])
     return {'type': 'result', 'root': path, 'uid': os.geteuid(), 'username': pwd.getpwuid(os.geteuid()).pw_name,
             'status': 'cancelled' if reason == 'cancelled' else 'partial' if reason or root['incomplete'] else 'complete',
             'reason': reason or ('unreadable_entries' if root['incomplete'] else ''),
             'elapsed_seconds': round(clock()-started, 2),
             'estimated_percent': 100 if not reason and not root['incomplete'] else round(min(99.9, completed_work*100), 3),
-            'scope': scope, 'filesystem': 'multiple' if scope == 'all_local' else containing[-1]['filesystem'],
+            'scope': scope, 'grouping': grouping, **({'owner_uid': owner_uid} if owner_uid is not None else {}), 'filesystem': 'multiple' if scope == 'all_local' else containing[-1]['filesystem'],
             'filesystems': filesystem_results,
-            **stats, 'detail_level': 'directories', 'saved_directories': directory_count,
+            **stats, 'detail_level': 'users' if owners is not None else 'directories', 'saved_directories': directory_count,
             'paged': stream, 'nodes': [root] if stream else nodes}
 
 
@@ -487,7 +567,7 @@ def main():
         print(json.dumps(value, ensure_ascii=True, separators=(',', ':')), flush=True)
     control = ScanControl(emit, stop)
     emit(scan(request['path'], request['seconds'], emit, control,
-              max_nodes=request.get('max_entries', 0), stream=True, scope=request.get('scope', 'directory'), realtime=request.get('realtime', False), paused_duration=control.duration, enforce_scope=True, approved_sensitive=request.get('approved_sensitive') is True))
+              max_nodes=request.get('max_entries', 0), stream=True, scope=request.get('scope', 'directory'), realtime=request.get('realtime', False), paused_duration=control.duration, enforce_scope=True, approved_sensitive=request.get('approved_sensitive') is True, grouping=request.get('grouping', 'directory'), owner_uid=request.get('owner_uid')))
 
 
 if __name__ == '__main__':

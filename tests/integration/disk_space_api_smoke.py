@@ -43,7 +43,7 @@ def exercise(root, base_url, context, enrollment, require):
     require(request(base)[1]['limits']['seconds'] is None and request(base)[1]['limits']['entries'] is None,'unlimited scan capabilities')
     body={'path':'/tmp/work/tests/integration/fixtures','mode':'basic','seconds':0,'max_entries':0}
     require(request(base,body,{'Origin':'https://foreign.invalid'})[0]==403,'disk scan cross-origin refused')
-    for change in [{'path':'/../etc'},{'path':'relative'},{'seconds':-1},{'max_entries':-1},{'mode':'sudo'},{'command':'rm'},{'scope':'network'},{'scope':'all_local'}]:
+    for change in [{'path':'/../etc'},{'path':'relative'},{'seconds':-1},{'max_entries':-1},{'mode':'sudo'},{'command':'rm'},{'scope':'network'},{'scope':'all_local'},{'owner_uid':1001},{'owner_uid':-1},{'owner_uid':4294967295}]:
         require(request(base,body|change)[0] in (400,422),'invalid disk scan scope/budget/command rejected')
     require(request(base,body|{'mode':'full'})[0]==400,'Basic Agent cannot request root scan')
     low_space=Path('/tmp/easymanage-low-space')
@@ -78,8 +78,12 @@ def exercise(root, base_url, context, enrollment, require):
     history=request(base)[1]
     require(history['scans'][0]['id']==id and 'nodes' not in json.dumps(history),'history response is bounded summary, not repeated full trees')
     require(request(base+'/'+id+'/cancel',{})[0]==200,'completed scan cancellation is idempotent')
+    require(request(base+'?grouping=invalid')[0]==400,'unknown occupancy grouping rejected')
+    require(request(base,body|{'grouping':'users'})[0]==400,'user scans cannot be limited to a home/directory')
     before_sensitive=request(base)[1]['scans']
     sensitive_body=body|{'path':'/','scope':'all_local','max_entries':1}
+    require(request(base,sensitive_body|{'grouping':'users','owner_uid':1001})[0]==401,'selected-user scan keeps administrator authorization')
+    require(request(base,sensitive_body|{'grouping':'users'})[0]==401,'whole-machine user aggregation retains administrator authorization')
     require(request(base,sensitive_body)[0]==401,'all-local and root ranges require this browser administrator authorization')
     require(request(base+'/review',sensitive_body)[0]==401,'security review cannot be obtained by a public browser')
     require(request(base,sensitive_body|{'confirmed':True,'review_token':str(uuid.uuid4())})[0]==401,'forged confirmation does not bypass administrator authorization')
@@ -269,6 +273,21 @@ def exercise(root, base_url, context, enrollment, require):
                 and request(base+'/'+shared_id)[1]['status']=='running','shared cancellation remains confined to the selected existing root job')
     finally:
         subprocess.run(psql+[f"UPDATE disk_space_scans SET status='complete' WHERE id='{shared_id}'"],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    owner_id=str(uuid.uuid4())
+    owner_root=shared_root|{'name':'/','allocated':9000,'files':2,'directories':2}
+    owner=shared_child|{'name':'alice (UID 1001)','allocated':9000,'files':2,'directories':2}
+    owner_disk=shared_child|{'id':2,'parent':1,'name':'/data/outside-home','allocated':9000,'files':2,'directories':2}
+    owner_result=shared_result|{'root':'/','scope':'all_local','grouping':'users','owner_uid':1001,'detail_level':'users','saved_directories':3,'nodes':[owner_root]}
+    encoded=json.dumps(owner_result).replace("'","''");entries=json.dumps([owner_root,owner,owner_disk]).replace("'","''")
+    seed=f"INSERT INTO disk_space_scans(id,node_id,mode,root_path,scope,status,progress,result) VALUES('{owner_id}','{node}','full','/','all_local','complete','{{\"grouping\":\"users\",\"owner_uid\":1001}}'::jsonb,'{encoded}'::jsonb);"
+    seed+=f"INSERT INTO disk_space_directories SELECT '{owner_id}',n.* FROM jsonb_to_recordset('{entries}'::jsonb) AS n(id BIGINT,parent BIGINT,name TEXT,kind TEXT,allocated BIGINT,apparent BIGINT,files BIGINT,directories BIGINT,issue TEXT,incomplete BOOLEAN,mtime BIGINT,scan_path TEXT);"
+    subprocess.run(psql+[seed],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    users=request(base+'?grouping=users')[1]['scans']
+    require(len(users)==1 and users[0]['id']==owner_id and users[0]['grouping']=='users' and users[0]['owner_uid']==1001,'user occupancy snapshots have a separate bounded history')
+    require(all(s['id']!=owner_id for s in request(base+'?grouping=directory')[1]['scans']),'directory history excludes user aggregation')
+    require(request(base+'/'+owner_id)[1]['result']==owner_result,'user occupancy totals persist with exact grouping and machine scope')
+    require(request(base+'/'+owner_id+'/entries')[1]['entries']==[owner],'user occupancy rankings are queryable through paginated summaries')
+    require(request(base+'/'+owner_id+'/entries?parent=1')[1]['entries']==[owner_disk],'per-user disk paths outside home survive snapshot persistence')
     exercise_summary_migration(node,require)
     print('PASS isolated disk-space HTTPS, PostgreSQL persistence, actual fixed scanner, permissions, input/origin checks, filesystem refusal and small history responses',flush=True)
     return node

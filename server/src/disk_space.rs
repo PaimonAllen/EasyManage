@@ -264,7 +264,7 @@ async fn prune(pool: &PgPool, scans: &Scans) -> Result<(), OperationsError> {
         .collect();
     sqlx::query("UPDATE disk_space_scans SET status='interrupted',finished_at=NOW(),message='扫描工作进程已结束但结果未保存，请重新扫描' WHERE status='running' AND NOT(id=ANY($1)) AND started_at<NOW()-INTERVAL '1 minute'")
         .bind(active).execute(pool).await.map_err(|_|db_error())?;
-    sqlx::query("DELETE FROM disk_space_scans WHERE status<>'running' AND (started_at < NOW()-INTERVAL '7 days' OR id IN (SELECT id FROM (SELECT id,ROW_NUMBER() OVER(PARTITION BY node_id,mode ORDER BY started_at DESC) AS per_node,ROW_NUMBER() OVER(ORDER BY started_at DESC) AS total FROM disk_space_scans WHERE status<>'running') r WHERE per_node>3 OR total>30))")
+    sqlx::query("DELETE FROM disk_space_scans WHERE status<>'running' AND (started_at < NOW()-INTERVAL '7 days' OR id IN (SELECT id FROM (SELECT id,ROW_NUMBER() OVER(PARTITION BY node_id,mode,COALESCE(progress->>'grouping','directory') ORDER BY started_at DESC) AS per_node,ROW_NUMBER() OVER(ORDER BY started_at DESC) AS total FROM disk_space_scans WHERE status<>'running') r WHERE per_node>3 OR total>30))")
         .execute(pool).await.map_err(|_| db_error())?;
     Ok(())
 }
@@ -315,6 +315,8 @@ fn target(state: &OperationsState, id: Uuid) -> Result<Target, OperationsError> 
 struct ListQuery {
     #[serde(default = "default_storage")]
     storage: String,
+    #[serde(default)]
+    grouping: Option<String>,
 }
 // A node-bound capability only this read-only module can mint. It never grants
 // a browser permission to use administrator credentials in other operations.
@@ -349,14 +351,17 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Response, OperationsError> {
     validate_storage(&query.storage)?;
+    if query.grouping.as_deref().is_some_and(|g| !matches!(g, "directory" | "users")) {
+        return Err(OperationsError::bad_request("扫描统计方式无效"));
+    }
     let target = target(&state, node)?;
     let full = reported_agent_mode(&state.pool, node).await.unwrap_or(false);
     let authorized = full;
     let jobs = if query.storage == "realtime" {
         state.disk_space.live_summaries(node)?
     } else {
-        let rows = sqlx::query("SELECT id,mode,scope,root_path,status,started_at,finished_at,progress,message FROM disk_space_scans WHERE node_id=$1 ORDER BY started_at DESC LIMIT 8")
-            .bind(node).fetch_all(&state.pool).await.map_err(|_| db_error())?;
+        let rows = sqlx::query("SELECT id,mode,scope,root_path,status,started_at,finished_at,progress,message FROM disk_space_scans WHERE node_id=$1 AND ($2::TEXT IS NULL OR COALESCE(progress->>'grouping','directory')=$2) ORDER BY started_at DESC LIMIT 8")
+            .bind(node).bind(&query.grouping).fetch_all(&state.pool).await.map_err(|_| db_error())?;
         rows.iter().map(summary).collect::<Result<Vec<_>, _>>()?
     };
     let (active_count, node_active_count) = {
@@ -364,7 +369,7 @@ async fn list(
         (active.len(), active.values().filter(|(existing, _)| *existing == node).count())
     };
     let memory_result_count = state.disk_space.live.lock().map_err(|_| OperationsError::busy())?.len();
-    let jobs = jobs.into_iter().map(|value| {
+    let jobs = jobs.into_iter().filter(|value| query.grouping.as_ref().is_none_or(|g| value["grouping"].as_str().unwrap_or("directory") == g)).map(|value| {
         let id=value["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).ok_or_else(OperationsError::registry)?;
         scan_control(&state,id,value)
     }).collect::<Result<Vec<_>,OperationsError>>()?;
@@ -450,6 +455,8 @@ fn summary(row: &sqlx::postgres::PgRow) -> Result<Value, OperationsError> {
         json!({"storage":"snapshot","id":row.try_get::<Uuid,_>("id").map_err(|_|db_error())?,
         "mode":row.try_get::<String,_>("mode").map_err(|_|db_error())?,
         "scope":row.try_get::<String,_>("scope").map_err(|_|db_error())?,
+        "grouping":row.try_get::<Value,_>("progress").map_err(|_|db_error())?.get("grouping").and_then(Value::as_str).unwrap_or("directory"),
+        "owner_uid":row.try_get::<Value,_>("progress").map_err(|_|db_error())?.get("owner_uid").cloned().unwrap_or(Value::Null),
         "root_path":row.try_get::<String,_>("root_path").map_err(|_|db_error())?,
         "status":row.try_get::<String,_>("status").map_err(|_|db_error())?,
         "started_at":row.try_get::<DateTime<Utc>,_>("started_at").map_err(|_|db_error())?,
@@ -673,7 +680,7 @@ async fn pause(
     Ok(response(json!({"requested_paused":request.paused,"message":if request.paused {"已请求暂停，等待扫描器确认"} else {"已请求继续扫描"}})))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     path: String,
@@ -683,6 +690,10 @@ struct Request {
     max_entries: u64,
     #[serde(default = "default_scope")]
     scope: String,
+    #[serde(default = "default_grouping")]
+    grouping: String,
+    #[serde(default)]
+    owner_uid: Option<u32>,
     #[serde(default = "default_storage")]
     storage: String,
     #[serde(default)]
@@ -694,6 +705,14 @@ struct Request {
     #[serde(skip)]
     sensitive_authorized: bool,
 }
+impl Default for Request {
+    fn default() -> Self {
+        Self { path: String::new(), mode: String::new(), seconds: 0, max_entries: 0,
+            scope: default_scope(), grouping: default_grouping(), owner_uid: None, storage: default_storage(),
+            viewer: None, review_token: None, confirmed: false, sensitive_authorized: false }
+    }
+}
+fn default_grouping() -> String { "directory".into() }
 fn default_scope() -> String {
     "directory".into()
 }
@@ -701,6 +720,9 @@ fn default_scope() -> String {
 fn validate(request: &Request) -> Result<(), OperationsError> {
     validate_storage(&request.storage)?;
     if !matches!(request.mode.as_str(), "basic" | "full")
+        || request.owner_uid.is_some_and(|uid| uid == u32::MAX || request.grouping != "users")
+        || !matches!(request.grouping.as_str(), "directory" | "users")
+        || (request.grouping == "users" && request.scope != "all_local")
         || !matches!(request.scope.as_str(), "directory" | "all_local")
         || (request.scope == "all_local" && request.path != "/")
         || (request.seconds != 0 && !(5..=86400).contains(&request.seconds))
@@ -774,8 +796,8 @@ async fn start(
     .await?;
     let (lease, stop, memory) = state.disk_space.acquire(id, node, &request)?;
     if request.storage == "snapshot" {
-        sqlx::query("INSERT INTO disk_space_scans(id,node_id,mode,root_path,scope,status) VALUES($1,$2,$3,$4,$5,'running')")
-            .bind(id).bind(node).bind(&request.mode).bind(&request.path).bind(&request.scope).execute(&state.pool).await.map_err(db_query_error)?;
+        sqlx::query("INSERT INTO disk_space_scans(id,node_id,mode,root_path,scope,status,progress) VALUES($1,$2,$3,$4,$5,'running',$6)")
+            .bind(id).bind(node).bind(&request.mode).bind(&request.path).bind(&request.scope).bind(json!({"grouping":request.grouping,"owner_uid":request.owner_uid})).execute(&state.pool).await.map_err(db_query_error)?;
     }
     let runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
@@ -823,7 +845,8 @@ async fn start(
 }
 
 fn invocation(request: &Request, username: &str) -> String {
-    let mut value = json!({"path":request.path,"mode":request.mode,"seconds":request.seconds,"max_entries":request.max_entries,"username":username,"scope":request.scope,"approved_sensitive":request.sensitive_authorized});
+    let mut value = json!({"path":request.path,"mode":request.mode,"seconds":request.seconds,"max_entries":request.max_entries,"username":username,"scope":request.scope,"grouping":request.grouping,"approved_sensitive":request.sensitive_authorized});
+    if let Some(uid) = request.owner_uid { value["owner_uid"] = json!(uid); }
     if request.storage == "realtime" {
         value["realtime"] = json!(true);
     }
@@ -855,7 +878,7 @@ fn validate_identity(
     Ok(())
 }
 
-fn validate_entry(node: &Value, root: &str, scope: &str) -> Result<u64, OperationsError> {
+fn validate_entry(node: &Value, root: &str, scope: &str, grouping: &str) -> Result<u64, OperationsError> {
     let invalid = || OperationsError::ssh("目录条目格式校验失败");
     let id = node["id"]
         .as_u64()
@@ -892,7 +915,8 @@ fn validate_entry(node: &Value, root: &str, scope: &str) -> Result<u64, Operatio
         }
     } else if node["parent"].as_u64().is_none_or(|parent| parent >= id)
         || name.is_empty()
-        || (!filesystem_root && (name.len() > 255 || name.contains(['/', '\0'])))
+        || (!filesystem_root && (name.len() > if grouping == "users" { 2048 } else { 255 } || name.contains('\0') || (grouping != "users" && name.contains('/'))))
+        || (grouping == "users" && node["parent"] != 0 && (!name.starts_with('/') || name.chars().any(char::is_control) || name.split('/').any(|p| p == "." || p == "..")))
         || name == "."
         || name == ".."
     {
@@ -911,6 +935,8 @@ struct Output {
     mode: String,
     username: String,
     scope: String,
+    grouping: String,
+    owner_uid: Option<u32>,
     storage_checked_at: Instant,
     storage_stop: Option<&'static str>,
     live: Option<live::Job>,
@@ -930,6 +956,8 @@ impl Output {
             mode: request.mode.clone(),
             username: username.to_owned(),
             scope: request.scope.clone(),
+            grouping: request.grouping.clone(),
+            owner_uid: request.owner_uid,
             storage_checked_at: Instant::now() - Duration::from_secs(3),
             storage_stop: None,
         }
@@ -984,7 +1012,7 @@ impl Output {
                 Some("metadata") if !self.authenticated => {
                     if (value["platform"]=="windows")!=self.windows{return Err(OperationsError::ssh("扫描平台不匹配"));}
                     validate_identity(&value, &self.root, &self.mode, &self.username)?;
-                    if value["scope"] != self.scope {
+                    if value["scope"] != self.scope || value["grouping"].as_str().unwrap_or("directory") != self.grouping || value["owner_uid"] != json!(self.owner_uid) {
                         return Err(OperationsError::ssh("扫描范围不匹配"));
                     }
                     if let Some(job) = &self.live {
@@ -1006,7 +1034,7 @@ impl Output {
                         .ok_or(OperationsError::ssh("扫描批次格式错误"))?;
                     let mut batch = HashSet::new();
                     for node in nodes {
-                        let entry = validate_entry(node, &self.root, &self.scope)?;
+                        let entry = validate_entry(node, &self.root, &self.scope, &self.grouping)?;
                         if entry > self.next_id || !batch.insert(entry) {
                             return Err(OperationsError::ssh("扫描条目顺序无效"));
                         }
@@ -1027,7 +1055,7 @@ impl Output {
                     }
                 }
                 Some("progress") if self.last_progress.elapsed() >= Duration::from_secs(1) => {
-                    let progress = json!({"estimated_percent":value["estimated_percent"].as_f64().filter(|n|n.is_finite()).map(|n|n.clamp(0.0,99.9)),"visited":value["visited"].as_u64().unwrap_or(0),
+                    let progress = json!({"grouping":self.grouping,"owner_uid":self.owner_uid,"estimated_percent":value["estimated_percent"].as_f64().filter(|n|n.is_finite()).map(|n|n.clamp(0.0,99.9)),"visited":value["visited"].as_u64().unwrap_or(0),
                         "errors":value["errors"].as_u64().unwrap_or(0),"elapsed_seconds":value["elapsed_seconds"].as_f64().unwrap_or(0.0)});
                     if let Some(job) = &self.live {
                         job.lock()
@@ -1044,15 +1072,17 @@ impl Output {
                     validate_identity(&value, &self.root, &self.mode, &self.username)?;
                     if value["paged"] != true
                         || value["scope"] != self.scope
-                        || value["detail_level"] != "directories"
+                        || value["owner_uid"] != json!(self.owner_uid)
+                        || value["grouping"].as_str().unwrap_or("directory") != self.grouping
+                        || value["detail_level"] != if self.grouping == "users" { "users" } else { "directories" }
                         || value["saved_directories"].as_u64() != Some(self.next_id)
-                        || value["visited"].as_u64().is_none_or(|n| n < self.next_id)
+                        || value["visited"].as_u64().is_none_or(|n| self.grouping != "users" && n < self.next_id)
                         || !matches!(
                             value["status"].as_str(),
                             Some("complete" | "partial" | "cancelled")
                         )
                         || value["nodes"].as_array().is_none_or(|n| n.len() != 1)
-                        || validate_entry(&value["nodes"][0], &self.root, &self.scope)? != 0
+                        || validate_entry(&value["nodes"][0], &self.root, &self.scope, &self.grouping)? != 0
                     {
                         return Err(OperationsError::ssh("扫描汇总不完整"));
                     }
@@ -1446,7 +1476,7 @@ mod tests {
         };
         assert!(validate(&request).is_ok());
         assert!(!invocation(&request, "fixture").contains("/usr/bin/timeout"));
-        assert!(invocation(&request,"fixture").ends_with(&shell_quote(&json!({"path":request.path,"mode":"basic","seconds":0,"max_entries":0,"username":"fixture","scope":"directory","approved_sensitive":false}).to_string())));
+        assert!(invocation(&request,"fixture").ends_with(&shell_quote(&json!({"path":request.path,"mode":"basic","seconds":0,"max_entries":0,"username":"fixture","scope":"directory","grouping":"directory","approved_sensitive":false}).to_string())));
         assert!(
             validate(&Request {
                 scope: "all_local".into(),
@@ -1467,25 +1497,46 @@ mod tests {
         assert!(validate(&all).is_ok());
     }
     #[test]
+    fn user_aggregation_requires_whole_machine_and_valid_disk_paths() {
+        let mut request: Request = serde_json::from_value(json!({"path":"/","mode":"basic","seconds":0,"grouping":"users","scope":"all_local"})).unwrap();
+        assert!(validate(&request).is_ok());
+        assert!(invocation(&request, "fixture").contains("users"));
+        request.owner_uid = Some(0);
+        assert!(validate(&request).is_ok());
+        assert!(invocation(&request, "fixture").contains("\"owner_uid\":0"));
+        request.owner_uid = Some(u32::MAX);
+        assert!(validate(&request).is_err());
+        request.owner_uid = Some(1001);
+        assert!(validate(&request).is_ok());
+        request.scope = "directory".into();
+        assert!(validate(&request).is_err());
+        let mut disk = json!({"id":2,"parent":1,"name":"/data/disk","kind":"directory","scan_path":null,
+            "allocated":4096,"apparent":20,"files":1,"directories":0,"issue":null,"incomplete":false,"mtime":0});
+        assert!(validate_entry(&disk, "/", "all_local", "users").is_ok());
+        assert!(validate_entry(&disk, "/", "all_local", "directory").is_err());
+        disk["name"] = json!("/data/../other");
+        assert!(validate_entry(&disk, "/", "all_local", "users").is_err());
+    }
+    #[test]
     fn filesystem_roots_require_explicit_scope_and_stable_path() {
         let node = json!({"id":1,"parent":0,"name":"/data/disk","kind":"directory","scan_path":"/data/disk",
             "allocated":0,"apparent":0,"files":0,"directories":0,"issue":null,"incomplete":false,"mtime":0});
-        assert!(validate_entry(&node, "/", "all_local").is_ok());
-        assert!(validate_entry(&node, "/", "directory").is_err());
+        assert!(validate_entry(&node, "/", "all_local", "directory").is_ok());
+        assert!(validate_entry(&node, "/", "directory", "directory").is_err());
         let mut changed = node.clone();
         changed["scan_path"] = json!("/other");
-        assert!(validate_entry(&changed, "/", "all_local").is_err());
+        assert!(validate_entry(&changed, "/", "all_local", "directory").is_err());
         let mut nested = node.clone();
         nested["parent"] = json!(1);
         nested["id"] = json!(2);
-        assert!(validate_entry(&nested, "/", "all_local").is_err());
+        assert!(validate_entry(&nested, "/", "all_local", "directory").is_err());
         // Enforce directory-only storage at the transport boundary as well as
         // the database; a scanner regression cannot restore per-file storage.
         let mut file = node.clone();
         file["kind"] = json!("file");
         file["name"] = json!("private-file");
         file["scan_path"] = Value::Null;
-        assert!(validate_entry(&file, "/", "directory").is_err());
+        assert!(validate_entry(&file, "/", "directory", "directory").is_err());
     }
     fn realtime_request() -> Request {
         serde_json::from_value(json!({"mode":"basic","path":"/tmp/fixture","seconds":0,"storage":"realtime"})).unwrap()

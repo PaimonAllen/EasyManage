@@ -107,3 +107,15 @@ Windows pwsh discovery: `windows_pwsh_discovery.ps1 -DiscoveryPath <runtime/src/
 暂停回归：在原隔离命名空间额外把私有空 ext4 临时目录可写映射到 `/tmp/control-fixture`，设置 `EASYMANAGE_TEST_DISK_CONTROL_FIXTURE=/tmp/control-fixture` 后运行 `isolated_smoke.py --disk-space-only`。该专用入口保留 API 初始化与全部磁盘检查，省略无关的网络探测套件。测试仅在该绑定内生成合成文件，实际通过 HTTPS 控制固定扫描器，验证暂停确认后计数不增长、暂停时间不消耗时限、同一任务继续、暂停中取消，以及跨源和已结束任务拒绝；结束清理合成文件，不扫描生产目录。
 
 磁盘并发回归：`--machine-disk-space-only` 配合私有 `/tmp/control-fixture`（`EASYMANAGE_TEST_DISK_CONTROL_FIXTURE`）会以真实 SSH 会话启动同机 10 个扫描，逐个确认暂停、第 11 个拒绝、取消互不影响以及释放后重新准入；监控原有两条长连接保持。协调器单测另覆盖竞争准入、100 份内存结果上限和最旧已结束结果清理。
+
+按用户占用扫描复用私有 mount namespace 的两个 tmpfs 和 bind mount 夹具，按合成 inode UID 验证跨磁盘、home 之外数据、已删除账户 UID、硬链接和挂载去重，以及中断后的下限标记；不扫描宿主数据。磁盘 HTTPS 回归同时验证用户与目录快照分离、归属汇总和磁盘路径持久化、非法统计方式拒绝，以及全机范围仍须管理员确认。
+
+`web/tests/diskSpace-users-browser.mjs` 在上述私有 bwrap 中使用真实 Chromium 和合成接口，验证用户排行、UID 筛选、各磁盘展开、慢请求合并、全机扫描参数与确认绑定；同时验证实时/快照目录树的右键复制绝对路径、中文/空格名称、挂载路径覆盖、菜单关闭和复制失败反馈。将独立 Playwright 安装只读映射到 `/tmp/browser-deps`，通过 `PLAYWRIGHT_BROWSERS_PATH` 指向其浏览器缓存。可用 `EASYMANAGE_BROWSER_TEST_OUTPUT` 指定截图目录；全部请求留在私有网络，不连接生产 API。
+
+检测开关三态回归：在上述私有 bwrap 环境运行 `isolated_smoke.py --proxy-monitoring-only --server-binary <新版本> --proxy-monitoring-baseline <旧 schema-26 版本>`。验证旧暂停状态迁移、全开/全关覆盖单项、单项独立开启、新上传默认值、并发导入/总操作、过期修改拒绝，以及真实 PostgreSQL 和平台重启后的保留。所有代理请求由私有 Unix socket 合成内核处理，不连接生产或外网。
+
+`web/tests/proxy-monitoring-browser.mjs` 使用同一隔离规范和测试专用 Playwright，验证三态汇总、鼠标滑动、键盘和手机触摸、取消确认、单项/本机覆盖、上传默认值及深浅主题窄屏布局。
+
+超级传输回归：在上述私有网络中以 namespace root 创建不连接宿主的 dummy 网卡 transfer0，地址 10.233.0.1/24，可添加无网关的 default dev transfer0 路由供 Chromium 发现直连接口；随后嵌套 user namespace 映射回非 root UID，保留私有 /tmp 可写，再运行 isolated_smoke.py --super-transfer-only。入口仅允许 lo 和该 dummy 网卡，拒绝宿主网络及外部网关。验证真实 WebCrypto、96 MiB 密文中转与暂停/F5 续传、发送端离线缓存恢复、20 MiB RTCDataChannel 直连、重启及旧平台回退/再次升级。Playwright 和 Chromium 单独只读映射到 /tmp/browser-deps，不加入平台运行依赖。
+
+如果源码快照位于 tmpfs，磁盘扫描入口还须把仓库的合成 tests/integration/fixtures 从本地磁盘只读映射到同名测试路径，避免把内存文件系统误当成受支持的本地磁盘；测试不得放宽生产扫描器的文件系统白名单。

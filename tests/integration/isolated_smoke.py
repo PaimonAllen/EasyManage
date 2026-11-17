@@ -52,7 +52,12 @@ def ensure_sandbox(args):
         raise RuntimeError("Refusing tests without a private tmpfs mounted at /tmp")
     interfaces = {name for _, name in socket.if_nameindex()}
     if interfaces != {"lo"}:
-        raise RuntimeError("Refusing tests with a non-loopback network interface")
+        if not args.super_transfer_only or interfaces != {"lo", "transfer0"}:
+            raise RuntimeError("Refusing tests with an unexpected network interface")
+        link = json.loads(subprocess.check_output(["ip", "-d", "-j", "link", "show", "transfer0"], text=True))
+        routes = json.loads(subprocess.check_output(["ip", "-j", "route"], text=True))
+        if link[0].get("linkinfo", {}).get("info_kind") != "dummy" or any(r.get("dev") != "transfer0" or r.get("dst") not in ("10.233.0.0/24", "default") or r.get("gateway") for r in routes):
+            raise RuntimeError("Transfer tests require only a private unconnected dummy interface")
     if os.geteuid() == 0:
         raise RuntimeError("Use a non-root uid inside the disposable environment (PostgreSQL requirement)")
     if not args.server_binary.is_file():
@@ -1184,12 +1189,31 @@ def smoke(args):
                                 str(Path(__file__).parent / "fixtures/ssh_loopback_redirect.c"), "-ldl", env=env, log=log)
                     server_env |= {"HOME": str(controller_home), "USER": "smoke", "LD_PRELOAD": str(shim),
                                    "EASYMANAGE_AGENT_CA_CERTIFICATE": str(ca_certificate),"EASYMANAGE_DATABASE_MAX_CONNECTIONS":"1"}
-                if args.previous_server_binary is not None:
+                if args.previous_server_binary is not None and not args.super_transfer_only:
                     from resource_upgrade_smoke import exercise as exercise_upgrade
                     exercise_upgrade(args.previous_server_binary,args.server_binary,root,server_env,base_url,
                         ssl.create_default_context(cafile=str(ca_certificate)),enrollment,log,require)
                 from proxy_lab_smoke import prepare as prepare_proxy_lab
                 server_env['EASYMANAGE_PROXY_CORE_BINARY']=str(prepare_proxy_lab(root))
+                saved_monitoring_upgrade = None
+                if args.proxy_monitoring_only and args.proxy_monitoring_baseline:
+                    server = subprocess.Popen([str(args.proxy_monitoring_baseline.resolve())], cwd=root, env=server_env, stdout=log, stderr=subprocess.STDOUT)
+                    baseline_context = ssl.create_default_context(cafile=str(ca_certificate))
+                    baseline_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=baseline_context))
+                    deadline = time.monotonic() + 25
+                    while True:
+                        try:
+                            with baseline_opener.open(base_url + "/api/v1/health/ready", timeout=1) as response:
+                                if response.status == 200:
+                                    break
+                        except (OSError, urllib.error.URLError):
+                            pass
+                        if server.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError("Legacy monitoring fixture did not become ready")
+                        time.sleep(.1)
+                    from proxy_monitoring_smoke import prepare_upgrade
+                    saved_monitoring_upgrade = prepare_upgrade(base_url, baseline_context, require)
+                    stop_process(server)
                 server = subprocess.Popen([str(args.server_binary.resolve())], cwd=root, env=server_env, stdout=log, stderr=subprocess.STDOUT)
                 context = ssl.create_default_context(cafile=str(ca_certificate))
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
@@ -1204,7 +1228,55 @@ def smoke(args):
                     if server.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("Isolated EasyManage server did not become ready")
                     time.sleep(0.1)
-                exercise_api(base_url, context, enrollment, node_id)
+                if args.proxy_monitoring_only:
+                    from proxy_monitoring_smoke import exercise as exercise_monitoring, verify as verify_monitoring, verify_upgrade
+                    if saved_monitoring_upgrade is not None:
+                        verify_upgrade(base_url, context, saved_monitoring_upgrade, require)
+                    saved_monitoring = exercise_monitoring(root, base_url, context, require)
+                    stop_process(server)
+                    pg_args = postgres.args
+                    stop_process(postgres)
+                    postgres = subprocess.Popen(pg_args, env=env, stdout=log, stderr=subprocess.STDOUT)
+                    deadline = time.monotonic() + 15
+                    while subprocess.run([str(pg_bin / "pg_isready"), "-h", "127.0.0.1", "-p", "55432", "-U", "smoke"],
+                                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Monitoring fixture database did not restart")
+                        time.sleep(.1)
+                    server = subprocess.Popen([str(args.server_binary.resolve())], cwd=root, env=server_env, stdout=log, stderr=subprocess.STDOUT)
+                    deadline = time.monotonic() + 25
+                    while True:
+                        try:
+                            with opener.open(base_url + "/api/v1/health/ready", timeout=1) as response:
+                                if response.status == 200:
+                                    break
+                        except (OSError, urllib.error.URLError):
+                            pass
+                        if server.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError("Monitoring fixture platform did not restart")
+                        time.sleep(.1)
+                    verify_monitoring(base_url, context, saved_monitoring, require)
+                    print("PASS focused isolated monitoring migration, bulk, overrides, uploads, races and persistence", flush=True)
+                    return
+                if not args.super_transfer_only:
+                    exercise_api(base_url, context, enrollment, node_id)
+                if args.super_transfer_only:
+                    shutil.copytree(Path('/tmp/work/web/dist'),web,dirs_exist_ok=True)
+                    from super_transfer_smoke import exercise as exercise_transfer
+                    def restart_transfer_controller(binary=None):
+                        nonlocal server
+                        stop_process(server)
+                        server=subprocess.Popen([str((binary or args.server_binary).resolve())],cwd=root,env=server_env,stdout=log,stderr=subprocess.STDOUT)
+                        deadline=time.monotonic()+30
+                        while time.monotonic()<deadline:
+                            try:
+                                with opener.open(base_url+'/api/v1/health/ready',timeout=1) as response:
+                                    if response.status==200:return
+                            except (OSError,urllib.error.URLError):pass
+                            time.sleep(.1)
+                        raise AssertionError('Transfer controller failed to restart')
+                    exercise_transfer(root,base_url,context,require,restart_transfer_controller,args.host_netns,args.host_mntns,args.previous_server_binary)
+                    return
                 if args.machine_disk_space_only:
                     from machine_onboarding_smoke import exercise as exercise_machine_disk
                     exercise_machine_disk(args.agent_binary,root,env,base_url,context,enrollment,require,disk_only=True)
@@ -1410,6 +1482,9 @@ if __name__ == "__main__":
     parser.add_argument("--machine-admin-credentials",action="store_true",help="Focused real SSH administrator password/key vault and saved-credential operations regression")
     parser.add_argument("--machine-admin-http2",action="store_true",help="Real TLS/HTTP2 split-cookie administrator authorization, renewal and platform restart")
     parser.add_argument("--usage-history",action="store_true",help="Standalone seven-day history, cache, calendar boundaries and reader isolation")
+    parser.add_argument("--proxy-monitoring-only", action="store_true", help="Private monitoring migration, bulk/individual switches, imports and restart regression")
+    parser.add_argument("--proxy-monitoring-baseline", type=Path, help="Optional legacy schema-26 binary for private monitoring migration")
+    parser.add_argument("--super-transfer-only",action="store_true",help="Private metadata API plus two real Chromium browser transfer/crypto/resume workflows")
     parser.add_argument("--disk-space-only",action="store_true",help="Run API bootstrap and disk-space regressions without unrelated network-probe suites")
     parser.add_argument("--disk-space",action="store_true",help="Read-only disk scanner task, permission and database API regression")
     parser.add_argument("--machine-disk-space-only",action="store_true",help="Run API bootstrap and real SSH Basic/Full scanner controls only")

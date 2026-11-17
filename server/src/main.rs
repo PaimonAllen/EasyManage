@@ -16,6 +16,7 @@ mod performance;
 mod permission_reviews;
 mod proxy_lab;
 mod read_cache;
+mod super_transfer;
 mod usage_history;
 
 use anyhow::{Context, Result};
@@ -158,6 +159,7 @@ async fn run() -> Result<()> {
     .merge(network::router(pool.clone()))
     .merge(documents::router(pool.clone()))
     .merge(external_platforms::router(pool.clone()))
+    .merge(super_transfer::router(pool.clone(), initialized.clone()))
     .merge(proxy_lab::router(pool.clone(), initialized.clone())?)
     .merge(usage_history::router(&pool))
     .merge(performance::router(pool, performance_monitor))

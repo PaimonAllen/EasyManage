@@ -195,6 +195,56 @@ assert sum(n['issue']=='duplicate_mount' for n in entries.values())==2
 assert r['nodes'][0]['allocated']==sum(n['allocated'] for n in entries.values() if n['parent']==0)
 assert all(n['incomplete'] is False for n in entries.values())
 assert [n['id'] for n in entries.values()]==list(range(r['saved_directories']))
+# Account files by their own inode owner, including data outside /home.
+from types import SimpleNamespace
+real_scandir=os.scandir
+uids={(a/'root-file').stat().st_ino:12345,(b/'user/payload').stat().st_ino:12345}
+class OwnedEntry:
+ def __init__(self,entry):self.entry=entry;self.name=entry.name
+ def stat(self,**kwargs):
+  value=self.entry.stat(**kwargs)
+  return SimpleNamespace(**{key:getattr(value,key) for key in dir(value) if key.startswith('st_')}|{'st_uid':uids.get(value.st_ino,value.st_uid)})
+class OwnedDirectory:
+ def __init__(self,fd):self.iterator=real_scandir(fd)
+ def __enter__(self):return (OwnedEntry(e) for e in self.iterator)
+ def __exit__(self,*args):self.iterator.close()
+os.link(b/'user/payload',b/'hardlink-again')
+with patch('os.scandir',side_effect=OwnedDirectory):
+ messages=[]
+ users=m['scan']('/',scope='all_local',grouping='users',allowed_fs={'tmpfs'},stream=True,realtime=True,emit=messages.append)
+ all_users=m['scan']('/',scope='all_local',grouping='users',allowed_fs={'tmpfs'})
+ selected=m['scan']('/',scope='all_local',grouping='users',owner_uid=12345,allowed_fs={'tmpfs'})
+ empty_owner=m['scan']('/',scope='all_local',grouping='users',owner_uid=54321,allowed_fs={'tmpfs'})
+assert selected['owner_uid']==12345 and selected['nodes'][0]['files']==2
+assert len([n for n in selected['nodes'] if n['parent']==0])==1
+assert selected['nodes'][0]['apparent']==4196
+assert {n['name'] for n in selected['nodes'] if n['parent']==1}=={str(a),str(b)}
+assert empty_owner['owner_uid']==54321 and empty_owner['nodes'][0]['allocated']==0
+assert len(empty_owner['nodes'])==2 and 'UID 54321' in empty_owner['nodes'][1]['name']
+for invalid in [-1,True,2**32-1]:
+ try:m['scan']('/',scope='all_local',grouping='users',owner_uid=invalid,allowed_fs={'tmpfs'})
+ except ValueError as error:assert str(error)=='invalid_owner_uid'
+ else:raise AssertionError('invalid owner UID accepted')
+print('PASS selected-user aggregation spans both disks, excludes other owners, deduplicates hardlinks and retains an explicit zero-usage result')
+
+assert users['status']=='complete' and users['grouping']=='users' and users['detail_level']=='users'
+rows={n['id']:n for message in messages if message['type']=='entries' for n in message['nodes']}
+owner=next(n for n in rows.values() if n['parent']==0 and 'UID 12345' in n['name'])
+assert owner['files']==2 and users['hardlinks']==1
+assert owner['allocated']==sum(p.stat().st_blocks*512 for p in [a/'root-file',b/'user/payload'])
+assert owner['apparent']==4196
+assert {n['name'] for n in rows.values() if n['parent']==owner['id']}=={str(a),str(b)}
+assert users['nodes'][0]['allocated']==sum(n['allocated'] for n in rows.values() if n['parent']==0)
+assert all_users['nodes'][0]==users['nodes'][0]
+assert len(rows)==users['saved_directories'] and list(rows)==list(range(len(rows)))
+assert not any(name in json.dumps(messages) for name in ['root-file','payload','hardlink-again'])
+partial=m['scan']('/',scope='all_local',grouping='users',allowed_fs={'tmpfs'},max_nodes=3)
+assert partial['status']=='partial' and partial['reason']=='entry_limit' and all(n['incomplete'] for n in partial['nodes'])
+try:m['scan'](str(a),grouping='users',allowed_fs={'tmpfs'})
+except ValueError as error:assert str(error)=='invalid_grouping'
+else:raise AssertionError('user scan must cover all local filesystems')
+(b/'hardlink-again').unlink()
+print('PASS user ownership across local filesystems outside home, per-disk breakdown, orphan UIDs, hardlink/bind deduplication, partial coverage and no file-name disclosure')
 limited=m['scan']('/',scope='all_local',allowed_fs={'tmpfs'},max_nodes=3)
 assert limited['status']=='partial' and limited['reason']=='entry_limit'
 assert m['scan']('/',scope='all_local',allowed_fs={'tmpfs'},cancelled=lambda:True)['status']=='cancelled'
