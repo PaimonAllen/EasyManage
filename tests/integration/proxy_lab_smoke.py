@@ -95,6 +95,8 @@ def exercise(root,url,context,require):
     profile=created['id'];path='/profiles/'+profile
     detail=request(path)[1];node=detail['nodes'][0];node_id=node['id']
     require(len(detail['nodes'])==2 and all(n['history']=='-'*480 and n['availability_percent'] is None for n in detail['nodes']),'new histories keep all unsampled slots unknown, without fabricated uptime')
+    require({n['ingress_ip'] for n in detail['nodes']}=={'8.8.8.8','1.1.1.1'} and all(n['ingress_ip_checked_at'] is None for n in detail['nodes']),
+        'paused nodes expose configured public IPs before their first probe')
     require('fixture-only-proxy-secret' not in json.dumps(detail) and 'fixture-only-proxy-secret' not in db("SELECT encode(definition,'escape') FROM proxy_lab_nodes"),'API and database node definitions never contain the plaintext proxy password')
     require((root/'proxy-lab/master.key').stat().st_mode&0o077==0,'separate proxy master key is private to the controller account')
     require(request('/profiles','POST',payload|{'yaml':"proxies: [ fixture-must-not-echo"})[0]==400 and 'fixture-must-not-echo' not in json.dumps(request('/profiles','POST',payload|{'yaml':"proxies: [ fixture-must-not-echo"})[1]),'malformed YAML returns safe location-only errors')
@@ -125,6 +127,8 @@ def exercise(root,url,context,require):
         if all(n['observed_samples']==1 for n in observed['nodes']):break
         time.sleep(.1)
     require(all(n['latest']['latency_ms']==17 and n['availability_percent']==100 and n['observed_samples']==1 and n['coverage_percent']<1 for n in observed['nodes']),'independent Unix core records one real slot, response latency and truthful observation coverage')
+    require(all(n['ingress_ip']==n['node_link']['latest']['link']['ingress_ip'] and n['ingress_ip_checked_at']==n['last_check'] for n in observed['nodes']),
+        'the current revision exposes the actual probe address even when its TCP port does not connect')
     require(len(status['test_sites'])==10 and status['availability_policy']==5 and status['pass_percent_inclusive']==80 and status['retention_days']==7
         and all(n['latest']['sites']==[17]*10 and n['latest']['policy']==5 for n in observed['nodes']),
         'ten HTTPS sites contribute verified compact evidence to each node, with the inclusive 80-percent policy')

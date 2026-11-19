@@ -429,6 +429,16 @@ pub async fn prepare(nodes: &[(Uuid, Value)]) -> Prepared {
     result
 }
 impl Prepared {
+    pub fn has_proxies(&self) -> bool {
+        !self.proxies.is_empty()
+    }
+
+    pub fn rejection(&self, id: Uuid) -> Option<(&str, &str)> {
+        self.rejected
+            .get(&id)
+            .map(|(state, detail)| (state.as_str(), detail.as_str()))
+    }
+
     pub fn dns_note(&self, id: Uuid) -> Option<&str> {
         self.dns_notes.get(&id).map(String::as_str)
     }
@@ -482,6 +492,7 @@ impl Prepared {
                     latency_ms: None,
                     detail,
                     kind: "tcp".into(),
+                    ingress_ip: None,
                 };
             }
             let Some((address, udp)) = target else {
@@ -490,6 +501,7 @@ impl Prepared {
                     latency_ms: None,
                     detail: "没有可确认的节点端口".into(),
                     kind: "tcp".into(),
+                    ingress_ip: None,
                 };
             };
             if udp {
@@ -498,6 +510,7 @@ impl Prepared {
                     latency_ms: None,
                     detail: "此节点使用 UDP；不以 TCP 失败推断 UDP 不可用".into(),
                     kind: "udp".into(),
+                    ingress_ip: Some(address.ip()),
                 };
             }
             let mut value = link_address(address).await;
@@ -546,9 +559,11 @@ async fn link_address(address: std::net::SocketAddr) -> super::history::NodeLink
         }
         .into(),
         kind: "tcp".into(),
+        ingress_ip: Some(address.ip()),
     }
 }
 impl Engine {
+    #[cfg(test)]
     pub async fn start(vault: &Vault, nodes: &[(Uuid, Value)], scoring: bool) -> Result<Self> {
         let prepared = prepare(nodes).await;
         Self::from_prepared(vault, &prepared, scoring).await

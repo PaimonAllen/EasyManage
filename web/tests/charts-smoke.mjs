@@ -130,6 +130,13 @@ try {
   }
   const mismatch={...proxyNode,scores:[evidence,{...evidence,provider:'ipure',ip:'1.1.1.1',purity:10,checked_at:new Date(now+1000).toISOString()}]};
   assert.equal(availability.reputationMean(mismatch,now).value,10);
+  const addressMarkup=node=>renderToStaticMarkup(React.createElement(proxyComponents.ProxyNodeAddresses,{node}));
+  const addresses=addressMarkup({...proxyNode,ingress_ip:'2606:4700::1111',ingress_ip_checked_at:evidence.checked_at});
+  assert.ok(addresses.includes('入口 IP')&&addresses.includes('2606:4700::1111')&&addresses.includes('出口 IP')&&addresses.includes('8.8.8.8'));
+  const manualAddress=addressMarkup({...proxyNode,scores:[{...evidence,method:'manual'}]});
+  assert.ok(manualAddress.includes('入口 IP 待确认')&&manualAddress.includes('出口 IP（手录）'));
+  const oldAddress=addressMarkup({...proxyNode,scores:[{...evidence,revision:1}]});
+  assert.ok(oldAddress.includes('出口 IP 待检测')&&!oldAddress.includes('8.8.8.8'));
   const reputation=renderToStaticMarkup(React.createElement(proxyComponents.ReputationResults,{node:proxyNode,providers:[{id:'ippure',name:'IPPure',url:'https://ippure.com/',api:true},{id:'ping0',name:'Ping0',url:'https://ping0.cc/',api:false}]}));
   assert.ok(reputation.includes('原分 20')&&reputation.includes('尚未手动检测')&&reputation.includes('noopener noreferrer'));
   console.log('PASS proxy availability keeps unknown coverage, partial buckets and separate API/manual evidence; stale, mismatched and previous-configuration scores never enter the current mean');

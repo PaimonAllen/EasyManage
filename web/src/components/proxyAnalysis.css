@@ -12,3 +12,8 @@
 .proxy-availability__checking svg{display:block;width:100%;height:100%;max-width:12px;max-height:12px;overflow:hidden}
 @keyframes proxy-checking-blink{0%,100%{opacity:1}50%{opacity:.2}}
 @media(prefers-reduced-motion:reduce){.proxy-availability__checking{animation:none}}
+
+.proxy-lab-node__identity{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;min-width:0;max-width:100%}
+.proxy-lab-node__addresses{display:flex;flex-wrap:wrap;gap:4px 16px;min-width:0;max-width:100%;color:var(--muted);font-size:12px}
+.proxy-lab-node__addresses span{min-width:0;overflow-wrap:anywhere}
+.proxy-lab-node__addresses code{color:var(--text)}

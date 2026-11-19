@@ -2,7 +2,7 @@ import {CheckboxLabel} from "./CheckboxLabel";
 import {lazy,Suspense,memo,useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {fetchProxyLab,fetchProxyDetails,fetchProxySources,importProxyProfile,renameProxyProfile,deleteProxyProfile,scoreProxyNodes,fetchReputationJob,saveManualReputation,
   LOCAL_NETWORK_PROFILE,type ProxyProbeSite,type ProxyLabStatus,type ProxyLabDetail,type ProxyLabNode,type ProxyProfile,type ReputationProvider,type ReputationJob,type LocalProxySource} from "../api/proxyLab";
-import {availabilityBuckets,availabilityView,pendingAvailabilitySlot,nodeEgress,nodeRegion,reputationMean,currentScore} from "../lib/proxyAvailability";
+import {availabilityBuckets,availabilityView,pendingAvailabilitySlot,nodeEgress,nodeEgressEvidence,nodeRegion,reputationMean,currentScore} from "../lib/proxyAvailability";
 import {formatDate} from "../lib/format";
 import "./proxyAnalysis.css";
 import ProxyMonitoring,{type MonitoringChange} from "./ProxyMonitoring";
@@ -51,7 +51,7 @@ export function ProxyProbeResults({node,sites=[],fallbacks=[],defaultOpen=false}
   if(!observation)return null;
   if((observation.policy??1)<2)return <p className="hint">最近一次为旧版单站检测；后续检测使用多站规则。</p>;
   const results=observation.sites??[];
-  if(!results.length)return <p className="hint">多站检测未取得逐站结果；请查看节点连接或内核状态。</p>;
+  if(!results.length)return observation.detail ? null : <p className="hint">本轮没有逐站 HTTPS 结果。</p>;
   const success=results.filter(ms=>ms>=0).length;const unknown=results.filter(ms=>ms===-2).length;
   return <details className="proxy-probe-details" open={defaultOpen}><summary>站点通过 {success}/{results.length} · {(success/results.length*100).toFixed(1)}%{unknown?` · ${unknown} 项未确认`:""}<small> · 检测明细</small></summary>
     <div className="proxy-probe-sites">{results.map((ms,index)=>{
@@ -148,7 +148,11 @@ export default function ProxyAnalysis(){
     const checkingAt=pendingAvailabilitySlot(status?.round,series.last_check,Boolean(status?.checking&&status.monitoring?.enabled!==false&&node.profileEnabled&&!node.unsupported&&checkingProfiles.some(p=>p.id===node.profileId)&&!(chartMode==="node_link"&&series.latest?.state==="unsupported")));
     const region=FOCUS.find(r=>r.id===location.region)?.name??(location.region==="OTHER"?"其他地区":location.region);
     return <div className="proxy-lab-node" key={node.id}>
-      <div className="proxy-lab-node__heading"><CheckboxLabel checked={chosen.includes(node.id)} disabled={disabled} onChange={()=>choose(node.id)}><strong>{node.name}</strong><span className="proxy-node-profile">所属配置：{node.profileName}{status?.monitoring?.enabled===false?" · 总开关暂停":node.profileEnabled?"":" · 已暂停"}</span></CheckboxLabel>
+      <div className="proxy-lab-node__heading">
+        <div className="proxy-lab-node__identity">
+          <CheckboxLabel checked={chosen.includes(node.id)} disabled={disabled} onChange={()=>choose(node.id)}><strong>{node.name}</strong><span className="proxy-node-profile">所属配置：{node.profileName}{status?.monitoring?.enabled===false?" · 总开关暂停":node.profileEnabled?"":" · 已暂停"}</span></CheckboxLabel>
+          <ProxyNodeAddresses node={node}/>
+        </div>
         <div className="proxy-lab-node__actions"><span className="muted">{node.protocol.toUpperCase()} · {!groupByRegion&&`${region} · `}{location.verified?"出口地区已核验":"地区按名称推断"}</span><button className="button button--small" disabled={disabled||!status?.core_available} onClick={()=>void score([node.id])}>检测 IP 评分</button><a className="button button--small button--secondary" href={`/proxy-history?profile=${encodeURIComponent(node.profileId)}&node=${encodeURIComponent(node.id)}&days=7`} target="_blank" rel="noopener noreferrer">测试历史 ↗</a><button className="button button--small button--secondary" onClick={()=>setManual(node)}>来源 / 录入</button></div>
       </div>
       <div className="proxy-lab-node__metrics"><span>{chartMode==="https"?"HTTPS 网站":"平台 → 节点"} · {series.availability_percent===null?"可用率 —":`可用率 ${series.availability_percent.toFixed(1)}%`}<small> · 覆盖 {series.coverage_percent.toFixed(1)}% · {series.observed_samples}/{series.expected_samples} 次</small></span>
@@ -269,6 +273,16 @@ function DeleteProfile({profile,onClose,onDeleted}:{profile:ProxyProfile;onClose
     <label>输入完整配置名称确认删除<input value={confirmation} disabled={busy} required spellCheck={false} onChange={e=>setConfirmation(e.target.value)} placeholder={profile.name}/></label>
     {error&&<p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button className="button button--danger" type="submit" disabled={busy||confirmation.trim()!==profile.name}>{busy?"正在删除…":"永久删除此配置"}</button></div>
   </form></dialog>;
+}
+
+export function ProxyNodeAddresses({node}:{node:ProxyLabNode}){
+  const egress=nodeEgressEvidence(node);
+  const ingressTitle=node.ingress_ip_checked_at?`最近检测 ${formatDate(node.ingress_ip_checked_at)}`:node.ingress_ip?"配置中的公网 IP":undefined;
+  const egressTitle=egress?formatDate(egress.observed_at??egress.checked_at):undefined;
+  return <div className="proxy-lab-node__addresses">
+    <span title={ingressTitle}>入口 IP {node.ingress_ip?<code>{node.ingress_ip}</code>:"待确认"}</span>
+    <span title={egressTitle}>{egress?.method==="manual"?"出口 IP（手录）":"出口 IP"} {egress?.ip?<code>{egress.ip}</code>:"待检测"}</span>
+  </div>;
 }
 
 export function ReputationResults({node,providers}:{node:ProxyLabNode;providers:ReputationProvider[]}){

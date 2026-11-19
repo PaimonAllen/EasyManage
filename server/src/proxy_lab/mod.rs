@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -579,8 +580,17 @@ async fn detail(State(state): State<Lab>, Path(id): Path<Uuid>) -> ApiResult<Val
     let now = Utc::now();
     let start = history::window(now);
     let start_date = DateTime::from_timestamp(start, 0).unwrap();
-    let rows=sqlx::query("SELECT id,name,protocol,region,unsupported,revision FROM proxy_lab_nodes WHERE profile_id=$1 AND active ORDER BY name,id").bind(id).fetch_all(&state.shared.pool).await.map_err(db)?;
-    let rounds=sqlx::query("SELECT slot,results FROM proxy_lab_rounds WHERE profile_id=$1 AND slot>=$2 AND slot<=NOW() ORDER BY slot LIMIT 480").bind(id).bind(start_date).fetch_all(&state.shared.pool).await.map_err(db)?;
+    let rows=sqlx::query("SELECT id,name,protocol,region,unsupported,revision,definition FROM proxy_lab_nodes WHERE profile_id=$1 AND active ORDER BY name,id").bind(id).fetch_all(&state.shared.pool).await.map_err(db)?;
+    let rounds=sqlx::query("SELECT slot,revision,results FROM proxy_lab_rounds WHERE profile_id=$1 AND slot>=$2 AND slot<=NOW() ORDER BY slot LIMIT 480").bind(id).bind(start_date).fetch_all(&state.shared.pool).await.map_err(db)?;
+    let revisions: HashMap<i64, i64> = rounds
+        .iter()
+        .map(|r| {
+            (
+                r.get::<DateTime<Utc>, _>("slot").timestamp(),
+                r.get("revision"),
+            )
+        })
+        .collect();
     let rounds: Vec<(i64, Value)> = rounds
         .into_iter()
         .map(|r| {
@@ -602,12 +612,29 @@ async fn detail(State(state): State<Lab>, Path(id): Path<Uuid>) -> ApiResult<Val
             .or_default()
             .push(r.get("score"));
     }
+    #[derive(Deserialize)]
+    struct ConfiguredServer<'a> {
+        server: &'a str,
+    }
+    let reader = state.shared.vault.reader().ok();
     let nodes:Vec<Value>=rows.into_iter().map(|r|{
-        let node:Uuid=r.get("id");let(h,latest,at,legacy)=histories.remove(&node).unwrap();
+        let node:Uuid=r.get("id");
+        let revision: i64 = r.get("revision");
+        let(h,latest,at,legacy)=histories.remove(&node).unwrap();
         let(lh,ll,la,_)=links.remove(&node).unwrap();
+        let observed_address = la
+            .filter(|at| revisions.get(&at.timestamp()) == Some(&revision))
+            .and_then(|at| Some((ll.as_ref()?.link.as_ref()?.ingress_ip?, at)))
+            .filter(|(ip, _)| engine::public_ip(*ip));
+        let ingress_ip = observed_address.map(|(ip, _)| ip).or_else(|| {
+            let plain = reader.as_ref()?(node, revision, r.get("definition")).ok()?;
+            let configured: ConfiguredServer<'_> = serde_json::from_slice(&plain).ok()?;
+            configured.server.parse::<IpAddr>().ok().filter(|ip| engine::public_ip(*ip))
+        });
         let lu=lh.bytes().filter(|c|matches!(*c,b'u'|b's')).count();let lo=lh.bytes().filter(|c|matches!(*c,b'u'|b's'|b'd')).count();
         let up=h.bytes().filter(|c|*c==b'u'||*c==b's').count();let observed=h.bytes().filter(|c|matches!(*c,b'u'|b's'|b'd')).count();
-        json!({"id":node,"name":r.get::<String,_>("name"),"protocol":r.get::<String,_>("protocol"),"region":r.get::<String,_>("region"),"unsupported":r.get::<Option<String>,_>("unsupported"),"revision":r.get::<i64,_>("revision"),
+        json!({"id":node,"name":r.get::<String,_>("name"),"protocol":r.get::<String,_>("protocol"),"region":r.get::<String,_>("region"),"unsupported":r.get::<Option<String>,_>("unsupported"),"revision":revision,
+            "ingress_ip":ingress_ip,"ingress_ip_checked_at":observed_address.map(|(_, at)| at),
             "node_link":{"history":lh,"latest":ll,"last_check":la,"available_samples":lu,"observed_samples":lo,"expected_samples":480,"availability_percent":if lo>0{Some(lu as f64/lo as f64*100.0)}else{None},"coverage_percent":lo as f64/480.0*100.0},
             "history":h,"legacy_samples":legacy,"latest":latest,"last_check":at,"available_samples":up,"observed_samples":observed,"expected_samples":480,
             "availability_percent":if observed>0{Some(up as f64/observed as f64*100.0)}else{None},"coverage_percent":observed as f64/480.0*100.0,"scores":scores.remove(&node).unwrap_or_default()})

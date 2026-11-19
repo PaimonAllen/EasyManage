@@ -149,11 +149,22 @@ impl Vault {
         Ok(out)
     }
     pub fn open(&self, id: Uuid, revision: i64, record: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        Self::open_record(&self.key(false)?, id, revision, record)
+    }
+    pub fn reader(&self) -> Result<impl Fn(Uuid, i64, &[u8]) -> Result<Zeroizing<Vec<u8>>>> {
+        let key = self.key(false)?;
+        Ok(move |id, revision, record: &[u8]| Self::open_record(&key, id, revision, record))
+    }
+    fn open_record(
+        key: &aead::LessSafeKey,
+        id: Uuid,
+        revision: i64,
+        record: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
         if record.len() < 30 || record.len() > 64 * 1024 + 30 || &record[..2] != b"P1" {
             return Err(failure());
         }
         let nonce: [u8; 12] = record[2..14].try_into().map_err(|_| failure())?;
-        let key = self.key(false)?;
         let mut body = Zeroizing::new(record[14..].to_vec());
         let n = key
             .open_in_place(

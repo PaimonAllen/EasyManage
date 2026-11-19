@@ -54,8 +54,24 @@ impl Failure {
         self.reasons.iter().all(|(_, r)| *r == Reason::Blocked)
     }
     pub(super) fn detail(&self) -> String {
+        let nonexistent = self
+            .reasons
+            .iter()
+            .filter(|(_, reason)| *reason == Reason::NxDomain)
+            .count()
+            >= 2;
+        let summary = if nonexistent {
+            "节点入口域名无法解析"
+        } else {
+            "节点 DNS 未确认"
+        };
+        let action = if nonexistent {
+            "。请从订阅来源获取最新 YAML 并覆盖同名配置。"
+        } else {
+            ""
+        };
         format!(
-            "节点 DNS 未确认（{}）；未开始节点连通性检测",
+            "{summary}（{}）；未开始节点连通性检测{action}",
             self.reasons
                 .iter()
                 .map(|(name, r)| format!("{name}：{}", r.text()))
@@ -85,10 +101,14 @@ struct Provider {
     name: &'static str,
     endpoint: &'static str,
 }
-const PROVIDERS: [Provider; 2] = [
+const PROVIDERS: [Provider; 3] = [
     Provider {
         name: "AliDNS DoH",
         endpoint: "https://dns.alidns.com/resolve",
+    },
+    Provider {
+        name: "DNSPod DoH",
+        endpoint: "https://doh.pub/dns-query",
     },
     Provider {
         name: "Cloudflare DoH",
@@ -562,6 +582,22 @@ mod tests {
             parse(&serde_json::to_vec(&value).unwrap(), "node.example", 1, 0),
             Err(Reason::Invalid)
         ));
+    }
+    #[test]
+    fn only_agreeing_nxdomain_providers_suggest_refreshing_the_subscription() {
+        let mut failure = Failure {
+            reasons: vec![
+                ("系统 DNS".into(), Reason::NoAddress),
+                ("AliDNS DoH".into(), Reason::NxDomain),
+                ("Cloudflare DoH".into(), Reason::Timeout),
+            ],
+        };
+        assert!(!failure.detail().contains("最新 YAML"));
+        failure
+            .reasons
+            .push(("DNSPod DoH".into(), Reason::NxDomain));
+        assert!(failure.detail().contains("最新 YAML"));
+        assert!(failure.detail().contains("未开始节点连通性检测"));
     }
     #[test]
     fn negative_and_reserved_answers_never_become_success() {

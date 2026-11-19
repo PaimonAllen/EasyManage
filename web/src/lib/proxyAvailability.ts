@@ -28,10 +28,13 @@ export function availabilityBuckets(history:string){
     return {index,up,down,known,unknown:5-known,samples:[...codes].map(availabilitySample),state:known===0?"unknown":down===0?(slow?"slow":"up"):up===0?"down":"mixed"};
   });
 }
-export function nodeEgress(node:ProxyLabNode):string|null{
+export function nodeEgressEvidence(node:ProxyLabNode):ReputationScore|undefined{
   const scores=node.scores.filter(s=>s.revision===node.revision&&s.ip);
   const detected=scores.filter(s=>s.method==="api");
-  return [...(detected.length?detected:scores)].sort((a,b)=>Date.parse(b.checked_at)-Date.parse(a.checked_at))[0]?.ip??null;
+  return [...(detected.length?detected:scores)].sort((a,b)=>Date.parse(b.checked_at)-Date.parse(a.checked_at))[0];
+}
+export function nodeEgress(node:ProxyLabNode):string|null{
+  return nodeEgressEvidence(node)?.ip??null;
 }
 export function currentScore(node:ProxyLabNode,score:ReputationScore,now=Date.now()){
   const at=Date.parse(score.observed_at??score.checked_at);

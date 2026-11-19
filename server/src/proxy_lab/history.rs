@@ -18,6 +18,8 @@ pub struct NodeLink {
     pub latency_ms: Option<u64>,
     pub detail: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_ip: Option<std::net::IpAddr>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SiteFeedback {

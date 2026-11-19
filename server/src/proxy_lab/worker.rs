@@ -250,6 +250,7 @@ fn unknown(id: Uuid, message: &str) -> history::Observation {
             latency_ms: None,
             detail: message.into(),
             kind: "tcp".into(),
+            ingress_ip: None,
         }),
         site_feedback: vec![],
     }
@@ -343,7 +344,7 @@ async fn check_all(state: &Lab, profiles: Vec<Pending>, at: DateTime<Utc>) -> an
     // nodes and profiles run independently; each node paces its own website requests.
     let spread = Duration::from_secs(if runnable.len() > 64 { 50 } else { 0 });
     let prepared = engine::prepare(&runnable).await;
-    let mut core = if runnable.is_empty() {
+    let mut core = if !prepared.has_proxies() {
         None
     } else {
         engine::Engine::from_prepared(&state.shared.vault, &prepared, false)
@@ -404,14 +405,16 @@ async fn check_profile(
     }
     // A single malformed protocol must not block unrelated configurations. The
     // normal path shares one core; startup failure falls back to profile isolation.
-    let mut fallback = if core.is_none() && batch.nodes.iter().any(|n| n.unsupported.is_none()) {
+    let mut fallback = None;
+    if core.is_none() && prepared.has_proxies() {
         let ids = batch.nodes.iter().map(|n| n.id).collect();
-        engine::Engine::from_prepared(&state.shared.vault, &prepared.subset(&ids), false)
-            .await
-            .ok()
-    } else {
-        None
-    };
+        let subset = prepared.subset(&ids);
+        if subset.has_proxies() {
+            fallback = engine::Engine::from_prepared(&state.shared.vault, &subset, false)
+                .await
+                .ok();
+        }
+    }
     let core = core.or(fallback.as_ref());
     // Provider YAMLs often repeat identical credentials under multiple names.
     // Share a real in-round measurement for exact aliases in this configuration;
@@ -446,7 +449,13 @@ async fn check_profile(
                             latency_ms: None,
                             detail: message,
                             kind: "unknown".into(),
+                            ingress_ip: None,
                         });
+                        value
+                    } else if let Some((state, detail)) = prepared.rejection(node.id) {
+                        let mut value = unknown(node.id, detail);
+                        value.state = state.into();
+                        value.link = Some(prepared.link(node.id).await);
                         value
                     } else {
                         let website = async {
@@ -569,6 +578,7 @@ mod queue_tests {
                 latency_ms: Some(17),
                 detail: "connected".into(),
                 kind: "tcp".into(),
+                ingress_ip: None,
             }
         };
         let (value, expired) =
@@ -664,34 +674,22 @@ pub fn start_score(state: Lab, profile: Uuid, selected: Vec<Uuid>, job: Uuid) {
             },
             result=tokio::time::timeout(Duration::from_secs(620),execute_score(&state,profile,&selected,job))=>result,
         };
-        match result {
-            Ok(Ok(())) => {
-                progress(
-                    &state,
-                    job,
-                    selected.len(),
-                    "本次手动检测完成；受限来源保留状态，可打开原站核验",
-                    "success",
-                )
+        if !matches!(result, Ok(Ok(()))) {
+            let done = state
+                .shared
+                .jobs
+                .lock()
                 .await
-            }
-            _ => {
-                let done = state
-                    .shared
-                    .jobs
-                    .lock()
-                    .await
-                    .get(&job)
-                    .map_or(0, |j| j.completed);
-                progress(
-                    &state,
-                    job,
-                    done,
-                    "检测未完成；已取得的结果保留。请检查检测内核、配置版本或平台连接",
-                    "failed",
-                )
-                .await;
-            }
+                .get(&job)
+                .map_or(0, |j| j.completed);
+            progress(
+                &state,
+                job,
+                done,
+                "检测未完成；已取得的结果保留。请检查检测内核、配置版本或平台连接",
+                "failed",
+            )
+            .await;
         }
     });
 }
@@ -710,8 +708,18 @@ async fn execute_score(
         .filter(|n| n.unsupported.is_none())
         .map(|n| (n.id, n.definition.clone()))
         .collect();
-    let mut engine = engine::Engine::start(&state.shared.vault, &runnable, true).await?;
-    for (index, node) in nodes.iter().enumerate() {
+    let prepared = engine::prepare(&runnable).await;
+    let mut engine = if prepared.has_proxies() {
+        engine::Engine::from_prepared(&state.shared.vault, &prepared, true)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let mut confirmed = 0;
+    let mut scored = 0;
+    let mut last_failure = String::new();
+    for (index, node) in nodes.into_iter().enumerate() {
         let revision = sqlx::query_scalar::<_, i64>(
             "SELECT revision FROM proxy_lab_nodes WHERE id=$1 AND active",
         )
@@ -729,53 +737,56 @@ async fn execute_score(
             "running",
         )
         .await;
-        let client = if node.unsupported.is_none() {
-            engine.score_client(node.id).await.ok()
-        } else {
-            None
-        };
-        if let Some(client) = client {
-            match score::egress(&client).await {
-                Ok(ip) => {
-                    let futures: Vec<_> = score::PROVIDERS
-                        .into_iter()
-                        .map(|provider| {
-                            let client = client.clone();
-                            async move { score::query(&client, &provider, ip).await }
-                        })
-                        .collect();
-                    let mut queries = stream::iter(futures).buffer_unordered(3);
-                    while let Some(value) = queries.next().await {
-                        state.save_score(node.id, node.revision, &value).await?;
+        let egress = if let Some(reason) = node.unsupported {
+            Err(("unsupported", reason))
+        } else if let Some((status, reason)) = prepared.rejection(node.id) {
+            let status = if status == "unsupported" {
+                "unsupported"
+            } else {
+                "unavailable"
+            };
+            Err((status, reason.to_owned()))
+        } else if let Some(engine) = engine.as_ref() {
+            match engine.score_client(node.id).await {
+                Ok(client) => match score::egress(&client).await {
+                    Ok(ip) => Ok((client, ip)),
+                    Err(reason) => {
+                        let link = prepared.link(node.id).await;
+                        let detail = if link.state == "down" {
+                            format!("{}。{reason}", link.detail)
+                        } else {
+                            reason
+                        };
+                        Err(("unavailable", detail))
                     }
-                }
-                Err(reason) => {
-                    for provider in &score::PROVIDERS {
-                        state
-                            .save_score(
-                                node.id,
-                                node.revision,
-                                &score::Score::unavailable(provider.id, "unavailable", &reason),
-                            )
-                            .await?;
-                    }
-                }
+                },
+                Err(_) => Err(("unavailable", "无法选择该节点的独立检测出口".into())),
             }
         } else {
-            for provider in &score::PROVIDERS {
-                state
-                    .save_score(
-                        node.id,
-                        node.revision,
-                        &score::Score::unavailable(
-                            provider.id,
-                            "unsupported",
-                            node.unsupported
-                                .as_deref()
-                                .unwrap_or("无法建立该节点的独立检测出口"),
-                        ),
-                    )
-                    .await?;
+            Err(("unavailable", "独立检测内核未就绪，未开始 IP 评分".into()))
+        };
+        match egress {
+            Ok((client, ip)) => {
+                confirmed += 1;
+                let mut queries = stream::iter(score::PROVIDERS)
+                    .map(|provider| {
+                        let client = client.clone();
+                        async move { score::query(&client, &provider, ip).await }
+                    })
+                    .buffer_unordered(3);
+                let mut has_score = false;
+                while let Some(value) = queries.next().await {
+                    has_score |= value.state == "ok" && value.raw_score.is_some();
+                    state.save_score(node.id, node.revision, &value).await?;
+                }
+                scored += usize::from(has_score);
+            }
+            Err((status, reason)) => {
+                for provider in &score::PROVIDERS {
+                    let value = score::Score::unavailable(provider.id, status, &reason);
+                    state.save_score(node.id, node.revision, &value).await?;
+                }
+                last_failure = reason;
             }
         }
         progress(
@@ -787,6 +798,25 @@ async fn execute_score(
         )
         .await;
     }
-    engine.shutdown().await;
+    if let Some(engine) = engine.as_mut() {
+        engine.shutdown().await;
+    }
+    let total = selected.len();
+    let (status, message) = if confirmed == 0 {
+        let detail = if total == 1 {
+            last_failure.as_str()
+        } else {
+            "请展开各节点的评分查看原因。"
+        };
+        ("failed", format!("未取得所选节点的公网出口 IP。{detail}"))
+    } else {
+        (
+            "success",
+            format!(
+                "已确认 {confirmed}/{total} 个节点的公网出口 IP，{scored} 个节点取得有效评分。"
+            ),
+        )
+    };
+    progress(state, job, total, &message, status).await;
     Ok(())
 }
