@@ -172,7 +172,7 @@ export function PermissionChecks({ nodes }: { nodes: NodeSummary[] }) {
             <Summary checks={audit.checks} isReviewed={isReviewed} />
             {audit.truncated && <p className="permission-limit">扫描超过上限：最多展示 64 个个人目录、32 个项目目录和 64 个 sudo 附加规则文件；未覆盖的路径状态未知。</p>}
             {!current && <p className="permission-limit">节点离线或权限快照超过 8 分钟，以下结果仅供历史参考。</p>}
-            {(node.metrics?.privilege?.native?.platform==="windows"?[{id:"windows_acl",title:"Windows NTFS ACL"},{id:"windows_firewall",title:"Windows 防火墙"}]:categories).map((category) => {
+            {(node.metrics?.privilege?.native?.platform==="windows"?[{id:"windows_acl",title:"Windows NTFS ACL"},{id:"windows_firewall",title:"Windows 防火墙"},{id:"windows_security",title:"Windows 安全配置"}]:categories).map((category) => {
               const checks = audit.checks.filter((item) => item.category === category.id);
               return <section className="permission-category" key={category.id}>
                 <h3>{category.title} <small>{checks.length} 项</small></h3>

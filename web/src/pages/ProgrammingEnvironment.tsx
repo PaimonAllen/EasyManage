@@ -24,7 +24,7 @@ export function ProgrammingEnvironment({ nodes }: { nodes: NodeSummary[] }) {
           <div><strong>新鲜清单</strong><span>{nodes.filter(node => fresh(node, "programming")).length}</span><small>在线且在已应用的采集有效期内</small></div>
           <div><strong>发现的工具</strong><span>{discovered}</span><small>不同节点分别计数</small></div>
         </div>
-        <p className="hint">检测范围：固定系统目录、Agent 运行用户的常见 bin 目录，以及 CUDA、ROCm、MATLAB 的常见安装目录。仅检查可执行文件元数据；版本仅显示已采集到的系统包版本，不能代表自定义安装的工具版本。“未发现”不等于未安装或不可用。</p>
+        <p className="hint">Linux 检查系统和 Agent 用户的常见安装目录。Windows 检查本地 PATH、已知用户工具目录及 CUDA、ROCm、MATLAB 等安装目录。仅检查可执行文件元数据；版本仅显示已采集到的系统包版本，不能代表自定义安装的工具版本。“未发现”不等于未安装或不可用。</p>
       </article>
       <div className="programming-toolbar">
         <span className="programming-filter-label">语言 / 类别</span>

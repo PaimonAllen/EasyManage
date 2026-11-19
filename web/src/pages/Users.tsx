@@ -1,3 +1,4 @@
+import {isWindows} from "../lib/hostPlatform";
 import { NodePanel } from "../components/NodePanel";
 import { useState } from "react";
 import {
@@ -53,7 +54,7 @@ export function Users({ nodes, targets }: { nodes: NodeSummary[]; targets: Opera
       <PageHeading
         eyebrow="People & sessions"
         title="用户状态"
-        description="root 与普通用户 · 排除系统账户 · 只读查看会话和账户基础状态"
+        description="查看各节点的本地账户、会话和进程数"
       />
       <section className="page-content">
         <UserManagement targets={targets} />
@@ -84,7 +85,7 @@ export function Users({ nodes, targets }: { nodes: NodeSummary[]; targets: Opera
           </select>
         </div>
         <p className="hint">
-          账户来源按系统普通用户 UID 范围识别，并始终包含 root；无法仅凭账户文件确认是否手工创建。登录线索分别列出终端记录、logind 会话和 SSH 进程，可覆盖部分 VS Code Remote-SSH 等非交互连接；来源可能重复，“至少”数量不可与来源计数相加，未检测到也不等于确定已退出。「状态」只核验登录 Shell 是否可执行，不代表密码、密钥或 SSH 策略一定可用。
+          Windows 按 SID 识别本地账户，登录数来自交互式登录会话，账户状态反映是否启用。Linux 按系统普通用户 UID 范围识别，并始终包含 root；无法仅凭账户文件确认是否手工创建。登录线索分别列出终端记录、logind 会话和 SSH 进程，可覆盖部分 VS Code Remote-SSH 等非交互连接；来源可能重复，“至少”数量不可与来源计数相加，未检测到也不等于确定已退出。「状态」只核验登录 Shell 是否可执行，不代表密码、密钥或 SSH 策略一定可用。
         </p>
         <p className="hint">每台机器可独立关闭用户状态采集；不影响其他监控，重启后保留设置。关闭不删除历史；权限检查和工具发现仍可能读取必要的基础账户信息。</p>
         {settingsError&&<p className="form-error" role="alert">{settingsError}</p>}
@@ -118,7 +119,7 @@ export function Users({ nodes, targets }: { nodes: NodeSummary[]; targets: Opera
                 <table>
                   <thead>
                     <tr>
-                      <th>用户 / UID</th>
+                      <th>用户 / {isWindows(node)?"SID":"UID"}</th>
                       <th>登录状态</th>
                       <th>进程</th>
                       <th>状态</th>

@@ -16,3 +16,4 @@ tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 sysinfo.workspace = true
+win32job = "2.1.0"

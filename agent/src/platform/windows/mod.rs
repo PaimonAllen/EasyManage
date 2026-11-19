@@ -25,19 +25,19 @@ const SCRIPT: &str = include_str!("inventory.ps1");
 async fn powershell(request: Value) -> Result<Value> {
     let pwsh = tokio::task::spawn_blocking(easymanage_runtime::shell::resolve_pwsh).await??;
     let mut child = tokio::process::Command::new(pwsh)
-    .args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "& ([scriptblock]::Create([Console]::In.ReadToEnd()))",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .context("PowerShell 7 (pwsh.exe) is required in PATH")?;
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([scriptblock]::Create([Console]::In.ReadToEnd()))",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("PowerShell 7 (pwsh.exe) is required in PATH")?;
     let script = format!(
         "& {{\n$request={} | ConvertFrom-Json\n{}\n}}\n",
         quote(&request.to_string()),
@@ -78,6 +78,7 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(value: Value) ->
 }
 fn checked_section(section: &str, value: Value) -> Result<Value> {
     match section {
+        "sockets" => canonical::<Vec<CpuSocketMetric>>(value),
         "users" => canonical::<Vec<UserStatus>>(value),
         "proxy" => canonical::<Vec<ProxyService>>(value),
         "hardware" => canonical::<HardwareDetails>(value),
@@ -152,6 +153,7 @@ impl Drop for NativeCollector {
 }
 impl PlatformCollector for NativeCollector {
     async fn initialize(state_database: &Path, _store: &Store) -> Result<Self> {
+        let process = ProcessSampler::default();
         let identity = powershell(json!({"identity":true})).await?;
         let identity = &identity["identity"];
         let native: NativeIdentity =
@@ -214,7 +216,7 @@ impl PlatformCollector for NativeCollector {
             disks: vec![],
             disk_at: None,
             issues: vec![],
-            process: ProcessSampler::default(),
+            process,
             state_database: state_database.into(),
             storage: None,
             storage_at: None,
@@ -322,6 +324,7 @@ impl PlatformCollector for NativeCollector {
                                     }
                                 };
                                 match section {
+                                    "sockets" => self.values["cpu_sockets"] = result.clone(),
                                     "users" => self.values["users"] = result.clone(),
                                     "proxy" => self.values["proxy_services"] = result.clone(),
                                     "hardware" => self.values["hardware_details"] = result.clone(),
@@ -370,6 +373,7 @@ impl PlatformCollector for NativeCollector {
                 ("ai_tools", 300, true),
                 ("proxy", 300, self.policy.proxy_enabled.unwrap_or(true)),
                 ("hardware", 86400, true),
+                ("sockets", self.policy.node_seconds, true),
                 (
                     "permissions",
                     self.policy.permission_seconds,
@@ -512,6 +516,11 @@ impl PlatformCollector for NativeCollector {
                     } else {
                         self.disk_totals.clear();
                     }
+                    if let Ok(sample) =
+                        serde_json::from_value::<HostTemperatures>(io["temperatures"].clone())
+                    {
+                        self.values["temperatures"] = json!(sample);
+                    }
                     self.disks = disks;
                     self.disk_at = Some((Instant::now(), Utc::now()));
                 }
@@ -522,7 +531,15 @@ impl PlatformCollector for NativeCollector {
                 .disk_at
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(self.policy.disk_seconds))
         {
-            self.disk_task = Some(tokio::spawn(async {
+            let sample_temperatures = self
+                .values
+                .get("temperatures")
+                .and_then(|sample| sample["collected_at"].as_str())
+                .and_then(|stamp| stamp.parse::<DateTime<Utc>>().ok())
+                .is_none_or(|at| {
+                    (Utc::now() - at).num_seconds() >= self.policy.disk_seconds.max(30) as i64 - 1
+                });
+            self.disk_task = Some(tokio::spawn(async move {
                 let disks = tokio::task::spawn_blocking(|| {
                     Disks::new_with_refreshed_list_specifics(
                         DiskRefreshKind::nothing().with_storage(),
@@ -543,7 +560,7 @@ impl PlatformCollector for NativeCollector {
                 })
                 .await
                 .unwrap_or_default();
-                let io = powershell(json!({"diskio":true}))
+                let io = powershell(json!({"diskio":true,"temperatures":sample_temperatures}))
                     .await
                     .unwrap_or(Value::Null);
                 (disks, io)
@@ -570,6 +587,36 @@ impl PlatformCollector for NativeCollector {
         let mut data = json!({"collected_at":Utc::now(),"cpu_usage_percent":fast.cpu_usage_percent,"load_average_one":null,"load_average_five":null,"load_average_fifteen":null,"memory_total_bytes":fast.memory_total_bytes,"memory_used_bytes":fast.memory_used_bytes,"swap_total_bytes":self.system.total_swap(),"swap_used_bytes":self.system.used_swap(),"uptime_seconds":System::uptime(),"disks":self.disks,"networks":networks,"gpus":self.gpus,"privilege":self.privilege,"platform_process":self.process.sample(),"platform_storage":self.storage,"collection_policy":self.policy,"fast_collected_at":fast.collected_at,"disk_collected_at":self.disk_at.map(|(_,at)|at),"gpu_collected_at":self.gpu_at.map(|(_,at)|at),"collection_issues":self.issues});
         for (key, value) in self.values.as_object().unwrap() {
             data[key] = value.clone();
+        }
+        self.system.refresh_cpu_frequency();
+        let mhz: Vec<_> = self
+            .system
+            .cpus()
+            .iter()
+            .map(|cpu| cpu.frequency())
+            .filter(|value| (1..=20_000).contains(value))
+            .collect();
+        if !mhz.is_empty() && mhz.len() <= 4096 {
+            let frequency = CpuFrequency {
+                collected_at: fast.collected_at,
+                average_mhz: mhz.iter().sum::<u64>() as f64 / mhz.len() as f64,
+                minimum_mhz: *mhz.iter().min().unwrap() as f64,
+                maximum_mhz: *mhz.iter().max().unwrap() as f64,
+                logical_cpus: mhz.len() as u32,
+            };
+            data["cpu_frequency"] = json!(frequency);
+        }
+        // Aggregate readings can be attributed to a socket only on a single-socket host.
+        if data["cpu_sockets"]
+            .as_array()
+            .is_some_and(|sockets| sockets.len() == 1)
+            && data["cpu_sockets"][0]["logical_cpus"].as_u64()
+                == Some(self.system.cpus().len() as u64)
+        {
+            data["cpu_sockets"][0]["usage_percent"] = json!(fast.cpu_usage_percent);
+            data["cpu_sockets"][0]["frequency"] = data["cpu_frequency"].clone();
+            data["cpu_sockets"][0]["temperature_celsius"] =
+                data["temperatures"]["cpu_celsius"].clone();
         }
         let mut samples = InventorySamples::default();
         for (name, seconds, dest) in [

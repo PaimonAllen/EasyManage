@@ -192,7 +192,7 @@ pub struct PlatformProcessMetric {
     pub disk_written_bytes_per_second: Option<f64>,
 }
 
-/// Dedicated EasyManage cgroup v2 only; never an entire login/user session.
+/// Dedicated EasyManage cgroup v2 or private Windows accounting job.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceResourceMetric {
     pub unit: String,

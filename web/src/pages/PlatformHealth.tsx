@@ -37,7 +37,7 @@ function detail(metric: ProcessMetricSummary | undefined, label: string, format:
 export function ResourceAccounting({name,usage,collectedAt,online=true,paused=false,seconds=15}:{name:string;usage?:PlatformProcessMetric|null;collectedAt?:string|null;online?:boolean;paused?:boolean;seconds?:number}) {
   const service = usage?.service;
   const evidence = resourceEvidence({present:!!usage,collectedAt,online,paused,seconds});
-  return <tr><td><strong>{name}</strong><small className={evidence === "current" ? "positive" : "muted"}>{RESOURCE_EVIDENCE[evidence]}</small><small>{formatDate(collectedAt)}</small><small>{usage?.sample_interval_seconds == null ? "等待新版采样" : `实测区间 ${usage.sample_interval_seconds.toFixed(1)} 秒`}</small><small>{service?.unit ?? "无独立服务口径"}</small></td>
+  return <tr><td><strong>{name}</strong><small className={evidence === "current" ? "positive" : "muted"}>{RESOURCE_EVIDENCE[evidence]}</small><small>{formatDate(collectedAt)}</small><small>{usage?.sample_interval_seconds == null ? "等待新版采样" : `实测区间 ${usage.sample_interval_seconds.toFixed(1)} 秒`}</small><small>{service?.unit==="easymanage-agent-windows-job.service"?"Windows Job · Agent 与子进程":service?.unit ?? "无独立服务口径"}</small></td>
     <td className="number">{usage?.cpu_percent_of_one_core == null ? "—" : formatCpu(usage.cpu_percent_of_one_core)}{usage?.children_cpu_percent_of_one_core != null && <small>已退出子进程 {formatCpu(usage.children_cpu_percent_of_one_core)}</small>}</td>
     <td className="number">{service?.cpu_percent_of_one_core == null ? "—" : formatCpu(service.cpu_percent_of_one_core)}</td>
     <td className="number">{service?.memory_current_bytes == null ? "—" : formatBytes(service.memory_current_bytes)}</td>
@@ -72,7 +72,7 @@ function PerformanceRow({ hostname, component, summary, current, storage, server
     <td><strong>{hostname}</strong><small>{component}{current ? ` · 当前 PID ${current.pid}` : ""}</small></td>
     <td>{summary.sample_count ? <><strong>{summary.sample_count.toLocaleString("zh-CN")} 个样本</strong><small className="performance-sample-time">起 {formatDate(summary.first_sample_at)}</small><small className="performance-sample-time">止 {formatDate(summary.last_sample_at)}</small></> : <span className="muted">尚无历史样本</span>}</td>
     <SummaryCell metric={summary.cpu_percent_of_host} format={formatCpu} extra={<>{detail(summary.cpu_percent_of_one_core,"单核均值",formatCpu)}{detail(summary.service_cpu_percent_of_one_core,"服务单核均值",formatCpu)}</>} />
-    <SummaryCell metric={summary.resident_memory_bytes} format={formatBytes} extra={detail(summary.service_memory_current_bytes,"服务（含缓存）",formatBytes)} />
+    <SummaryCell metric={summary.resident_memory_bytes} format={formatBytes} extra={detail(summary.service_memory_current_bytes,"服务整体",formatBytes)} />
     <SummaryCell metric={summary.disk_read_bytes_per_second} format={formatRate} />
     <SummaryCell metric={summary.disk_written_bytes_per_second} format={formatRate} />
     <StorageCell storage={storage} server={server} />
@@ -140,7 +140,7 @@ export function PlatformHealth() {
           <ResourceAccounting name="EasyManage Server" usage={data?.platform_process} collectedAt={data?.platform_process_collected_at} seconds={data?.sample_policy?.server_process_seconds} />
           {data?.nodes.map(node => <ResourceAccounting key={node.node_id} name={node.hostname} usage={node.agent_process} collectedAt={node.agent_process_collected_at} online={node.agent_to_platform_healthy} paused={node.monitoring_paused} seconds={data?.sample_policy?.report_seconds ?? 10} />)}
         </tbody></table></div>
-        <p className="hint">服务统计使用独立 EasyManage cgroup，包括仍在运行和已退出的采集子进程。没有独立服务（如 SSH 兼容守护）、控制器未开放或无权限时显示“—”，不会将整个用户会话、PostgreSQL、Nginx 或业务进程算入。服务内存包含缓存与内核记账；RSS 包含共享映射，两者不是包含关系，不能相加。服务块 I/O 是 cgroup 按设备的内核计数，设备映射层可能重复。逻辑读写包含缓存及 procfs 等读取，各口径不能相加。离线、暂停或采样过期时保留历史值并标注状态，不当作当前开销。旧版 Agent 更新后提供这些指标。</p>
+        <p className="hint">Windows 使用 EasyManage 专属 Job，内存为成员进程的私有提交量。Linux 服务统计使用独立 EasyManage cgroup，包括仍在运行和已退出的采集子进程。没有独立服务（如 SSH 兼容守护）、控制器未开放或无权限时显示“—”，不会将整个用户会话、PostgreSQL、Nginx 或业务进程算入。服务内存包含缓存与内核记账；RSS 包含共享映射，两者不是包含关系，不能相加。服务块 I/O 是 cgroup 按设备的内核计数，设备映射层可能重复。逻辑读写包含缓存及 procfs 等读取，各口径不能相加。离线、暂停或采样过期时保留历史值并标注状态，不当作当前开销。旧版 Agent 更新后提供这些指标。</p>
       </article>
       <NetworkResources />
       <CollectionSettings />

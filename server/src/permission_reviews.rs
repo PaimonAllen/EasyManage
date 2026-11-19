@@ -95,7 +95,7 @@ async fn mark(
     let check = &request.check;
     if !matches!(
         check.category.as_str(),
-        "home" | "shared" | "project" | "sudo" | "root" | "windows_acl" | "windows_firewall"
+        "home" | "shared" | "project" | "sudo" | "root" | "windows_acl" | "windows_firewall" | "windows_security"
     ) || check.title.is_empty()
         || check.title.len() > 256
         || check.path.is_empty()
