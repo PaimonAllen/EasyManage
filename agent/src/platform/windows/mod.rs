@@ -89,9 +89,6 @@ fn checked_section(section: &str, value: Value) -> Result<Value> {
         "storage" => Ok(
             json!({"block_devices":canonical::<Vec<BlockDevice>>(value["block_devices"].clone())?}),
         ),
-        "software" => Ok(
-            json!({"software_packages":canonical::<Vec<SoftwarePackage>>(value["software_packages"].clone())?,"running_services":canonical::<Vec<ServiceStatus>>(value["running_services"].clone())?}),
-        ),
         "programming" => Ok(
             json!({"programming_tools":canonical::<Vec<ProgrammingToolStatus>>(value["programming_tools"].clone())?}),
         ),
@@ -101,6 +98,18 @@ fn checked_section(section: &str, value: Value) -> Result<Value> {
         _ => anyhow::bail!("unknown inventory section"),
     }
 }
+#[derive(Default, serde::Deserialize)]
+struct SoftwareInventory {
+    software_packages: Vec<SoftwarePackage>,
+    running_services: Vec<ServiceStatus>,
+}
+
+struct GpuObservation {
+    sampler: crate::platform::common::gpu::Sampler,
+    metrics: Vec<GpuMetric>,
+    issue: Option<String>,
+}
+
 struct InventoryResult {
     requested: Vec<&'static str>,
     value: Result<Value>,
@@ -116,10 +125,12 @@ pub(crate) struct NativeCollector {
     privilege: AgentPrivilege,
     inventory: NodeInventory,
     values: Value,
+    software: SoftwareInventory,
     timestamps: HashMap<&'static str, (Instant, DateTime<Utc>)>,
     inventory_task: Option<JoinHandle<InventoryResult>>,
     retry_at: Instant,
-    gpu_task: Option<JoinHandle<(Vec<GpuMetric>, Option<String>)>>,
+    gpu_task: Option<JoinHandle<GpuObservation>>,
+    gpu_sampler: crate::platform::common::gpu::Sampler,
     gpus: Vec<GpuMetric>,
     gpu_at: Option<(Instant, DateTime<Utc>)>,
     gpu_retry: Instant,
@@ -135,6 +146,32 @@ pub(crate) struct NativeCollector {
     storage: Option<PlatformStorageMetric>,
     storage_at: Option<Instant>,
 }
+impl NativeCollector {
+    fn update_section(&mut self, section: &str, raw: Value) -> Result<()> {
+        if section == "software" {
+            self.software = serde_json::from_value(raw)?;
+            return Ok(());
+        }
+        let result = checked_section(section, raw)?;
+        match section {
+            "sockets" => self.values["cpu_sockets"] = result,
+            "users" => self.values["users"] = result,
+            "proxy" => self.values["proxy_services"] = result,
+            "hardware" => self.values["hardware_details"] = result,
+            "permissions" => self.values["permission_audit"] = result,
+            _ => {
+                if let Value::Object(fields) = result {
+                    self.values
+                        .as_object_mut()
+                        .expect("inventory object")
+                        .extend(fields);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for NativeCollector {
     fn drop(&mut self) {
         if let Some(t) = &self.inventory_task {
@@ -202,10 +239,12 @@ impl PlatformCollector for NativeCollector {
             privilege,
             inventory,
             values: json!({}),
+            software: SoftwareInventory::default(),
             timestamps: HashMap::new(),
             inventory_task: None,
             retry_at: Instant::now(),
             gpu_task: None,
+            gpu_sampler: Default::default(),
             gpus: vec![],
             gpu_at: None,
             gpu_retry: Instant::now(),
@@ -258,6 +297,11 @@ impl PlatformCollector for NativeCollector {
         Ok(self.inventory.clone())
     }
     fn collect_fast(&mut self) -> LiveMetrics {
+        if let Some(sample) = &self.last_fast
+            && crate::platform::fast_sample_is_fresh(self.network_at.elapsed(), &self.policy)
+        {
+            return sample.clone();
+        }
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.networks.refresh(true);
@@ -308,36 +352,18 @@ impl PlatformCollector for NativeCollector {
                 match task.await {
                     Ok(InventoryResult {
                         requested,
-                        value: Ok(value),
+                        value: Ok(mut value),
                     }) => {
                         self.issues.retain(|issue| {
                             !requested.contains(&issue.component.as_str())
                                 && issue.component != "windows_inventory"
                         });
                         for section in requested {
-                            if let Some(raw) = value.get(section) {
-                                let result = match checked_section(section, raw.clone()) {
-                                    Ok(result) => result,
-                                    Err(_) => {
-                                        self.issues.push(CollectionIssue{component:section.into(),message:"Windows inventory format unavailable; last valid observation retained".into()});
-                                        continue;
-                                    }
-                                };
-                                match section {
-                                    "sockets" => self.values["cpu_sockets"] = result.clone(),
-                                    "users" => self.values["users"] = result.clone(),
-                                    "proxy" => self.values["proxy_services"] = result.clone(),
-                                    "hardware" => self.values["hardware_details"] = result.clone(),
-                                    "permissions" => {
-                                        self.values["permission_audit"] = result.clone()
-                                    }
-                                    _ => {
-                                        if let Some(fields) = result.as_object() {
-                                            for (key, item) in fields {
-                                                self.values[key] = item.clone();
-                                            }
-                                        }
-                                    }
+                            if let Some(raw) = value.as_object_mut().and_then(|v| v.remove(section))
+                            {
+                                if self.update_section(section, raw).is_err() {
+                                    self.issues.push(CollectionIssue{component:section.into(),message:"Windows inventory format unavailable; last valid observation retained".into()});
+                                    continue;
                                 }
                                 self.timestamps
                                     .insert(section, (Instant::now(), Utc::now()));
@@ -402,7 +428,13 @@ impl PlatformCollector for NativeCollector {
         }
         if self.gpu_task.as_ref().is_some_and(|t| t.is_finished()) {
             if let Some(task) = self.gpu_task.take() {
-                if let Ok((gpus, issue)) = task.await {
+                if let Ok(GpuObservation {
+                    sampler,
+                    metrics: gpus,
+                    issue,
+                }) = task.await
+                {
+                    self.gpu_sampler = sampler;
                     self.issues.retain(|i| i.component != "gpu");
                     if let Some(message) = issue {
                         self.issues.push(CollectionIssue {
@@ -423,10 +455,14 @@ impl PlatformCollector for NativeCollector {
                 .gpu_at
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(self.policy.gpu_seconds))
         {
-            self.gpu_task = Some(tokio::spawn(async {
-                crate::platform::common::gpu::Sampler::default()
-                    .collect()
-                    .await
+            let mut sampler = std::mem::take(&mut self.gpu_sampler);
+            self.gpu_task = Some(tokio::spawn(async move {
+                let (metrics, issue) = sampler.collect().await;
+                GpuObservation {
+                    sampler,
+                    metrics,
+                    issue,
+                }
             }));
         }
         if self.overlay_task.as_ref().is_some_and(|t| t.is_finished()) {
@@ -635,8 +671,15 @@ impl PlatformCollector for NativeCollector {
         }
         data["inventory_samples"] = serde_json::to_value(samples).unwrap();
         data["inventory_collected_at"] = json!(self.timestamps.get("network").map(|(_, at)| at));
-        serde_json::from_value(data)
-            .expect("Windows collector constructs protocol-typed observations")
+        let mut snapshot: MetricsSnapshot = serde_json::from_value(data)
+            .expect("Windows collector constructs protocol-typed observations");
+        snapshot
+            .software_packages
+            .clone_from(&self.software.software_packages);
+        snapshot
+            .running_services
+            .clone_from(&self.software.running_services);
+        snapshot
     }
 }
 

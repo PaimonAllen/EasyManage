@@ -1,8 +1,8 @@
+use crate::report::PreparedReport;
 use anyhow::{Context, Result};
 use easymanage_protocol::AgentReport;
 #[cfg(target_os = "linux")]
 use easymanage_protocol::{HardwareDetails, HostSecurity};
-use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
@@ -224,30 +224,39 @@ impl Store {
         self.set_metadata("agent_token", token).await
     }
 
-    pub async fn enqueue(&self, report: &AgentReport) -> Result<i64> {
-        let mut value =
-            serde_json::to_value(report).context("failed to serialize metrics report")?;
-        let software = value["metrics"]
-            .as_object_mut()
-            .expect("snapshot object")
-            .remove("software_packages")
-            .unwrap_or_else(|| serde_json::json!([]));
-        let software = serde_json::to_string(&software)?;
-        let key = hex::encode(Sha256::digest(software.as_bytes()));
-        value["_software_key"] = serde_json::Value::String(key.clone());
-        let inventory = easymanage_protocol::report_inventory::take(&mut value["metrics"]);
-        let inventory_key = easymanage_protocol::report_inventory::digest(&inventory)?;
-        value["_inventory_key"] = serde_json::Value::String(inventory_key.clone());
-        // Old Agents must reject, rather than publish incomplete inventory after rollback.
-        value["_original_protocol"] = report.protocol_version.into();
-        value["protocol_version"] = easymanage_protocol::INVENTORY_CACHE_PROTOCOL_VERSION.into();
-        let inventory = serde_json::to_string(&inventory)?;
-        let payload = serde_json::to_string(&value)?;
-        let mut transaction = self.pool.begin().await?;
-        let inserted=sqlx::query("INSERT INTO outbox_software(digest,payload) VALUES(?1,?2) ON CONFLICT(digest) DO NOTHING")
-            .bind(&key).bind(software).execute(&mut *transaction).await?.rows_affected()>0;
-        let inventory_inserted = sqlx::query("INSERT INTO outbox_inventory(digest,payload) VALUES(?1,?2) ON CONFLICT(digest) DO NOTHING")
-            .bind(&inventory_key).bind(inventory).execute(&mut *transaction).await?.rows_affected()>0;
+    #[cfg(test)]
+    async fn enqueue(&self, report: &AgentReport) -> Result<i64> {
+        self.enqueue_prepared(&PreparedReport::new(report.clone())?)
+            .await
+    }
+
+    pub async fn enqueue_prepared(&self, report: &PreparedReport) -> Result<i64> {
+        let payload = report.queued()?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Check both keys in the same write transaction. On a cache hit SQLite
+        // receives only the digests, even for very large software inventories.
+        let (software_exists, inventory_exists): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM outbox_software WHERE digest=?1),
+                    EXISTS(SELECT 1 FROM outbox_inventory WHERE digest=?2)",
+        )
+        .bind(&report.software_key)
+        .bind(&report.inventory_key)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if !software_exists {
+            sqlx::query("INSERT INTO outbox_software(digest,payload) VALUES(?1,?2)")
+                .bind(&report.software_key)
+                .bind(&report.software)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if !inventory_exists {
+            sqlx::query("INSERT INTO outbox_inventory(digest,payload) VALUES(?1,?2)")
+                .bind(&report.inventory_key)
+                .bind(&report.inventory)
+                .execute(&mut *transaction)
+                .await?;
+        }
         let id = sqlx::query("INSERT INTO outbox (payload, created_at) VALUES (?1, ?2)")
             .bind(payload)
             .bind(chrono::Utc::now().to_rfc3339())
@@ -260,11 +269,11 @@ impl Store {
         .bind(OUTBOX_LIMIT)
         .execute(&mut *transaction)
         .await?;
-        if inserted {
+        if !software_exists {
             sqlx::query("DELETE FROM outbox_software WHERE digest NOT IN (SELECT json_extract(payload,'$._software_key') FROM outbox WHERE json_type(payload,'$._software_key')='text')")
                 .execute(&mut *transaction).await?;
         }
-        if inventory_inserted {
+        if !inventory_exists {
             sqlx::query("DELETE FROM outbox_inventory WHERE digest NOT IN (SELECT json_extract(payload,'$._inventory_key') FROM outbox WHERE json_type(payload,'$._inventory_key')='text')")
                 .execute(&mut *transaction).await?;
         }
@@ -407,6 +416,51 @@ mod tests {
             }
         }))
         .expect("valid test report")
+    }
+
+    #[test]
+    fn prepared_heartbeats_preserve_full_and_partially_cached_wire_formats() {
+        use easymanage_protocol::{
+            INVENTORY_CACHE_PROTOCOL_VERSION, SOFTWARE_CACHE_PROTOCOL_VERSION, report_inventory,
+        };
+        let mut original = report(Uuid::new_v4(), 123);
+        original
+            .metrics
+            .software_packages
+            .push(easymanage_protocol::SoftwarePackage {
+                name: "测试-package".into(),
+                version: "v1".into(),
+            });
+        original
+            .metrics
+            .running_services
+            .push(easymanage_protocol::ServiceStatus {
+                name: "fixture".into(),
+                state: "running".into(),
+            });
+        let original_json = serde_json::to_value(&original).unwrap();
+        let prepared = crate::report::PreparedReport::new(original).unwrap();
+        for reuse_software in [false, true] {
+            for reuse_inventory in [false, true] {
+                let mut expected = original_json.clone();
+                if reuse_software {
+                    expected["metrics"]["software_packages"] = json!([]);
+                    expected["reuse_software_inventory"] = true.into();
+                    expected["protocol_version"] = SOFTWARE_CACHE_PROTOCOL_VERSION.into();
+                }
+                if reuse_inventory {
+                    let inventory = report_inventory::take(&mut expected["metrics"]);
+                    expected["reuse_inventory"] =
+                        report_inventory::digest(&inventory).unwrap().into();
+                    expected["protocol_version"] = INVENTORY_CACHE_PROTOCOL_VERSION.into();
+                }
+                let body = prepared.wire(reuse_software, reuse_inventory).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    expected
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -639,16 +693,29 @@ mod tests {
             .fetch_all(&store.pool)
             .await
             .unwrap();
-        let id = store.enqueue(&report(Uuid::new_v4(), 7)).await.unwrap();
+        let current = crate::report::PreparedReport::new(report(Uuid::new_v4(), 7)).unwrap();
+        let id = store.enqueue_prepared(&current).await.unwrap();
         assert!(
-            !store.maintain_once().await.unwrap(),
+            !store.maintain_once(&current).await.unwrap(),
             "a pending report prevents idle compaction"
         );
         assert_eq!(store.oldest().await.unwrap().unwrap().0, id);
         store.acknowledge(id).await.unwrap();
         let before = std::fs::metadata(state.database()).unwrap().len();
         assert!(before > 16 * 1024 * 1024);
-        assert!(store.maintain_once().await.unwrap());
+        sqlx::raw_sql("INSERT INTO outbox_software VALUES('unused', '[]'); INSERT INTO outbox_inventory VALUES('unused', '{}');")
+            .execute(&store.pool).await.unwrap();
+        assert!(store.maintain_once(&current).await.unwrap());
+        let software: Vec<String> = sqlx::query_scalar("SELECT digest FROM outbox_software")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let inventory: Vec<String> = sqlx::query_scalar("SELECT digest FROM outbox_inventory")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(software, [current.software_key]);
+        assert_eq!(inventory, [current.inventory_key]);
         let after = std::fs::metadata(state.database()).unwrap().len();
         assert!(
             after < 1024 * 1024,
@@ -892,5 +959,59 @@ mod tests {
             999
         );
         store.pool.close().await;
+    }
+    #[tokio::test]
+    #[ignore = "synthetic heartbeat performance fixture; run explicitly in isolation"]
+    async fn benchmark_cached_heartbeats() {
+        let report_count = 100;
+        let state = TemporaryState::new();
+        let store = Store::open(&state.database()).await.unwrap();
+        let node = Uuid::from_u128(1);
+        let mut template = report(node, 1);
+        template.metrics.inventory_collected_at = Some("2026-11-01T00:00:00Z".parse().unwrap());
+        template.metrics.software_packages = (0..2000)
+            .map(|n| easymanage_protocol::SoftwarePackage {
+                name: format!("fixture-software-package-{n}"),
+                version: format!("1.4.{n}"),
+            })
+            .collect();
+        template.metrics.running_services = (0..200)
+            .map(|n| easymanage_protocol::ServiceStatus {
+                name: format!("fixture-service-{n}"),
+                state: "running".into(),
+            })
+            .collect();
+        sqlx::query("PRAGMA wal_autocheckpoint=0")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut wire_bytes = 0;
+        let mut started = std::time::Instant::now();
+        for index in 0..=report_count {
+            let mut report = template.clone();
+            report.metrics.uptime_seconds += index;
+            let report = crate::report::PreparedReport::new(report).unwrap();
+            let id = store.enqueue_prepared(&report).await.unwrap();
+            let bytes = std::hint::black_box(report.wire(true, true).unwrap());
+            store.acknowledge(id).await.unwrap();
+            if index == 0 {
+                sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+                started = std::time::Instant::now();
+            } else {
+                wire_bytes += bytes.len();
+            }
+        }
+        let elapsed = started.elapsed();
+        let (_, frames, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        println!(
+            "HEARTBEATS={report_count} ELAPSED_US={} WIRE_BYTES={wire_bytes} WAL_FRAMES={frames}",
+            elapsed.as_micros()
+        );
     }
 }

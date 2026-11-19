@@ -1,8 +1,8 @@
-use crate::config::AgentConfig;
+use crate::{config::AgentConfig, report::PreparedReport};
 use anyhow::{Context, Result, bail};
 use easymanage_protocol::{
     AGENT_TOKEN_HEADER, AgentControl, AgentControlRequest, AgentControlResponse, AgentLiveReport,
-    AgentReport, AgentReportResponse, CollectionPolicy, ENROLLMENT_TOKEN_HEADER, EnrollmentRequest,
+    AgentReportResponse, CollectionPolicy, ENROLLMENT_TOKEN_HEADER, EnrollmentRequest,
     EnrollmentResponse, NetworkGroup,
 };
 
@@ -18,7 +18,7 @@ pub struct ServerClient {
     enrollment_token: String,
     policy: std::sync::Mutex<Option<CollectionPolicy>>,
     control: std::sync::Mutex<Option<AgentControl>>,
-    software: std::sync::Mutex<Option<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+    software: std::sync::Mutex<Option<(uuid::Uuid, chrono::DateTime<chrono::Utc>, String)>>,
     inventory: std::sync::Mutex<Option<(uuid::Uuid, String)>>,
 }
 
@@ -75,47 +75,27 @@ impl ServerClient {
         serde_json::from_slice(&body).context("invalid enrollment response from server")
     }
 
-    pub async fn report(&self, token: &str, report: &AgentReport) -> Result<ReportOutcome> {
+    pub async fn report(&self, token: &str, report: &PreparedReport) -> Result<ReportOutcome> {
         let key = report
-            .metrics
-            .inventory_collected_at
-            .map(|at| (report.node_id, at));
+            .software_at
+            .map(|at| (report.node_id, at, report.software_key.clone()));
         let reuse = key.is_some()
             && self
                 .software
                 .lock()
                 .ok()
                 .is_some_and(|cached| *cached == key);
-        // Serialize once; remove only inventory explicitly acknowledged by this server.
-        let mut outgoing = serde_json::to_value(report)?;
-        let inventory = easymanage_protocol::report_inventory::take(&mut outgoing["metrics"]);
-        let inventory_digest = easymanage_protocol::report_inventory::digest(&inventory)?;
         let reuse_inventory = self.inventory.lock().ok().is_some_and(|cached| {
             cached.as_ref().is_some_and(|(node, digest)| {
-                *node == report.node_id && *digest == inventory_digest
+                *node == report.node_id && *digest == report.inventory_key
             })
         });
-        if reuse_inventory {
-            outgoing["reuse_inventory"] = serde_json::Value::String(inventory_digest.clone());
-            outgoing["protocol_version"] =
-                easymanage_protocol::INVENTORY_CACHE_PROTOCOL_VERSION.into();
-        } else {
-            easymanage_protocol::report_inventory::restore(&mut outgoing["metrics"], inventory);
-        }
-        if reuse {
-            outgoing["metrics"]["software_packages"] = serde_json::json!([]);
-            outgoing["reuse_software_inventory"] = true.into();
-            if !reuse_inventory {
-                outgoing["protocol_version"] =
-                    easymanage_protocol::SOFTWARE_CACHE_PROTOCOL_VERSION.into();
-            }
-        }
         let (mut status, mut body) = self
             .post_bytes(
                 "report",
                 AGENT_TOKEN_HEADER,
                 token,
-                serde_json::to_vec(&outgoing)?,
+                report.wire(reuse, reuse_inventory)?,
                 NetworkGroup::AgentReport,
             )
             .await
@@ -140,7 +120,7 @@ impl ServerClient {
                     "report",
                     AGENT_TOKEN_HEADER,
                     token,
-                    serde_json::to_vec(report)?,
+                    report.wire(false, false)?,
                     NetworkGroup::AgentReport,
                 )
                 .await
@@ -165,7 +145,7 @@ impl ServerClient {
         if let Ok(mut cached) = self.inventory.lock() {
             *cached = accepted
                 .inventory_cached
-                .filter(|key| *key == inventory_digest)
+                .filter(|key| *key == report.inventory_key)
                 .map(|key| (report.node_id, key));
         }
         if let Some(control) = accepted.agent_control {

@@ -424,8 +424,7 @@ impl Collector {
 
     pub fn collect_fast(&mut self) -> LiveMetrics {
         if let Some(sample) = &self.last_fast
-            && self.fast_refreshed_at.elapsed()
-                < Duration::from_millis(self.policy.live_seconds * 1000 - 250)
+            && crate::platform::fast_sample_is_fresh(self.fast_refreshed_at.elapsed(), &self.policy)
         {
             return sample.clone();
         }

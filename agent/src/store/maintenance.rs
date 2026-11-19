@@ -1,5 +1,6 @@
 //! Infrequent, idle-only SQLite housekeeping; never discard queued reports.
 use super::Store;
+use crate::report::PreparedReport;
 use anyhow::Result;
 use sqlx::{Connection, SqliteConnection};
 use std::{
@@ -37,15 +38,15 @@ impl Maintenance {
 }
 
 impl Store {
-    pub(crate) async fn maintain_if_due(&self) {
-        if self.maintenance.claim(Instant::now()) && self.maintain_once().await.is_err() {
+    pub(crate) async fn maintain_if_due(&self, current: &PreparedReport) {
+        if self.maintenance.claim(Instant::now()) && self.maintain_once(current).await.is_err() {
             // No SQLite contents or credentials in diagnostics; a failure is
             // deferred to the next hour and never fails metrics reporting.
             tracing::warn!("Agent SQLite housekeeping deferred; queued data retained");
         }
     }
 
-    pub(super) async fn maintain_once(&self) -> Result<bool> {
+    pub(super) async fn maintain_once(&self, current: &PreparedReport) -> Result<bool> {
         let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbox)")
             .fetch_one(&self.pool)
             .await?;
@@ -69,10 +70,14 @@ impl Store {
             .lock_handle()
             .await?
             .set_progress_handler(1000, move || started.elapsed() < SQL_BUDGET);
-        sqlx::query("DELETE FROM outbox_software WHERE digest IN (SELECT digest FROM outbox_software LIMIT 16) AND NOT EXISTS(SELECT 1 FROM outbox)")
+        // The next heartbeat usually references the same blobs. Removing them
+        // during hourly housekeeping would rewrite the entire current inventory.
+        sqlx::query("DELETE FROM outbox_software WHERE digest IN (SELECT digest FROM outbox_software WHERE digest <> ?1 LIMIT 16) AND NOT EXISTS(SELECT 1 FROM outbox)")
+            .bind(&current.software_key)
             .execute(&mut connection)
             .await?;
-        sqlx::query("DELETE FROM outbox_inventory WHERE digest IN (SELECT digest FROM outbox_inventory LIMIT 16) AND NOT EXISTS(SELECT 1 FROM outbox)")
+        sqlx::query("DELETE FROM outbox_inventory WHERE digest IN (SELECT digest FROM outbox_inventory WHERE digest <> ?1 LIMIT 16) AND NOT EXISTS(SELECT 1 FROM outbox)")
+            .bind(&current.inventory_key)
             .execute(&mut connection).await?;
         let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
             .fetch_one(&mut connection)

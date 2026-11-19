@@ -2,6 +2,7 @@
 use crate::client::{ReportOutcome, ServerClient};
 use crate::config::AgentConfig;
 use crate::platform::{self, PlatformCollector};
+use crate::report::PreparedReport;
 use crate::store::Store;
 use anyhow::{Context, Result};
 use easymanage_protocol::{
@@ -191,6 +192,7 @@ async fn flush_outbox(client: &ServerClient, store: &Store, token: &str) -> Resu
         let Some((id, report)) = store.oldest().await? else {
             break;
         };
+        let report = PreparedReport::new(report)?;
         send_queued_report(client, store, token, id, &report).await?;
     }
     Ok(())
@@ -217,7 +219,8 @@ async fn collect_and_send(
         inventory: inventory.clone(),
         metrics,
     };
-    let latest_id = store.enqueue(&report).await?;
+    let report = PreparedReport::new(report)?;
+    let latest_id = store.enqueue_prepared(&report).await?;
     if token.is_none() {
         *token = Some(enroll(client, store, node_id, &inventory).await?);
     }
@@ -231,7 +234,7 @@ async fn collect_and_send(
         )
         .await
         .context("upload batch deadline reached; unacknowledged metrics stay buffered")??;
-        store.maintain_if_due().await;
+        store.maintain_if_due(&report).await;
     }
     Ok(())
 }
@@ -241,7 +244,7 @@ async fn send_queued_report(
     store: &Store,
     token: &str,
     id: i64,
-    report: &AgentReport,
+    report: &PreparedReport,
 ) -> Result<()> {
     match client.report(token, report).await? {
         ReportOutcome::Accepted => store.acknowledge(id).await,

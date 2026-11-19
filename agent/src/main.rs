@@ -16,6 +16,8 @@ mod config;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod platform;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+mod report;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod store;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
