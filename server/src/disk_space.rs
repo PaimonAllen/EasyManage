@@ -11,6 +11,8 @@ use std::process::Stdio;
 mod live;
 #[path = "disk_space/safety.rs"]
 mod safety;
+#[path = "disk_space/scheduling.rs"]
+mod scheduling;
 
 const SCRIPT: &str = include_str!("../../deploy/linux/operations/scan-disk-space.py");
 // A message/page bound, not a total scan or file-count limit.
@@ -456,6 +458,7 @@ fn summary(row: &sqlx::postgres::PgRow) -> Result<Value, OperationsError> {
         "mode":row.try_get::<String,_>("mode").map_err(|_|db_error())?,
         "scope":row.try_get::<String,_>("scope").map_err(|_|db_error())?,
         "grouping":row.try_get::<Value,_>("progress").map_err(|_|db_error())?.get("grouping").and_then(Value::as_str).unwrap_or("directory"),
+        "owner_sid":row.try_get::<Value,_>("progress").map_err(|_|db_error())?.get("owner_sid").cloned().unwrap_or(Value::Null),
         "owner_uid":row.try_get::<Value,_>("progress").map_err(|_|db_error())?.get("owner_uid").cloned().unwrap_or(Value::Null),
         "root_path":row.try_get::<String,_>("root_path").map_err(|_|db_error())?,
         "status":row.try_get::<String,_>("status").map_err(|_|db_error())?,
@@ -694,6 +697,7 @@ struct Request {
     grouping: String,
     #[serde(default)]
     owner_uid: Option<u32>,
+    owner_sid: Option<String>,
     #[serde(default = "default_storage")]
     storage: String,
     #[serde(default)]
@@ -708,10 +712,24 @@ struct Request {
 impl Default for Request {
     fn default() -> Self {
         Self { path: String::new(), mode: String::new(), seconds: 0, max_entries: 0,
-            scope: default_scope(), grouping: default_grouping(), owner_uid: None, storage: default_storage(),
+            scope: default_scope(), grouping: default_grouping(), owner_uid: None, owner_sid: None, storage: default_storage(),
             viewer: None, review_token: None, confirmed: false, sensitive_authorized: false }
     }
 }
+fn valid_owner_sid(sid: &str) -> bool {
+    let Some(parts) = sid.strip_prefix("S-1-") else { return false };
+    let mut fields = parts.split('-');
+    let canonical = |field: &str| !field.is_empty() && (field == "0" || !field.starts_with('0')) && field.bytes().all(|byte| byte.is_ascii_digit());
+    let authority = fields.next().unwrap_or_default();
+    let sub: Vec<_> = fields.take(16).collect();
+    sid.len() <= 184 && canonical(authority) && authority.parse::<u64>().is_ok_and(|n| n < 1 << 48)
+        && (1..=15).contains(&sub.len()) && sub.iter().all(|s| canonical(s) && s.parse::<u32>().is_ok())
+}
+
+fn windows_drive_root(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'/'] if letter.is_ascii_alphabetic())
+}
+
 fn default_grouping() -> String { "directory".into() }
 fn default_scope() -> String {
     "directory".into()
@@ -720,6 +738,7 @@ fn default_scope() -> String {
 fn validate(request: &Request) -> Result<(), OperationsError> {
     validate_storage(&request.storage)?;
     if !matches!(request.mode.as_str(), "basic" | "full")
+        || request.owner_sid.as_ref().is_some_and(|sid| !valid_owner_sid(sid) || request.owner_uid.is_some() || request.grouping != "users")
         || request.owner_uid.is_some_and(|uid| uid == u32::MAX || request.grouping != "users")
         || !matches!(request.grouping.as_str(), "directory" | "users")
         || (request.grouping == "users" && request.scope != "all_local")
@@ -727,7 +746,7 @@ fn validate(request: &Request) -> Result<(), OperationsError> {
         || (request.scope == "all_local" && request.path != "/")
         || (request.seconds != 0 && !(5..=86400).contains(&request.seconds))
         || request.max_entries > i64::MAX as u64
-        || !(request.path.starts_with('/') || valid_windows_path(&request.path))
+        || !(request.path.starts_with('/') || valid_windows_path(&request.path) || windows_drive_root(&request.path))
         || request.path.len() > 2048
         || request.path.chars().any(char::is_control)
         || request.path.split('/').any(|p| p == ".." || p == ".")
@@ -797,20 +816,20 @@ async fn start(
     let (lease, stop, memory) = state.disk_space.acquire(id, node, &request)?;
     if request.storage == "snapshot" {
         sqlx::query("INSERT INTO disk_space_scans(id,node_id,mode,root_path,scope,status,progress) VALUES($1,$2,$3,$4,$5,'running',$6)")
-            .bind(id).bind(node).bind(&request.mode).bind(&request.path).bind(&request.scope).bind(json!({"grouping":request.grouping,"owner_uid":request.owner_uid})).execute(&state.pool).await.map_err(db_query_error)?;
+            .bind(id).bind(node).bind(&request.mode).bind(&request.path).bind(&request.scope).bind(json!({"grouping":request.grouping,"owner_uid":request.owner_uid,"owner_sid":request.owner_sid})).execute(&state.pool).await.map_err(db_query_error)?;
     }
     let runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
         let pool = state.pool.clone();
         let scans = state.disk_space.clone();
-        let worker = tokio::task::spawn_blocking(move || {
+        let worker = scheduling::run(move || {
             let _lease = lease;
             let _operations_lease = operations_lease;
             execute(&state, &target, &request, credentials, &stop, &runtime, id)
         })
         .await;
         let (status, result, message) = match worker {
-            Ok(Ok(value)) => (
+            Ok(value) => (
                 value["status"].as_str().unwrap_or("partial").to_owned(),
                 Some(value.clone()),
                 match value["reason"].as_str() {
@@ -822,12 +841,7 @@ async fn start(
                     _ => String::new(),
                 },
             ),
-            Ok(Err(error)) => ("failed".to_owned(), None, error.1.to_owned()),
-            Err(_) => (
-                "failed".to_owned(),
-                None,
-                "扫描任务异常终止，原文件未修改".to_owned(),
-            ),
+            Err(error) => ("failed".to_owned(), None, error.1.to_owned()),
         };
         if let Some(job) = memory {
             if let Ok(mut job) = job.lock() {
@@ -892,7 +906,7 @@ fn validate_entry(node: &Value, root: &str, scope: &str, grouping: &str) -> Resu
             || node["parent"] != 0
             || node["kind"] != "directory"
             || node["scan_path"].as_str() != Some(name)
-            || !(name.starts_with('/') || valid_windows_path(name))
+            || !(name.starts_with('/') || valid_windows_path(name) || windows_drive_root(name))
             || name.len() > 2048
             || name.chars().any(char::is_control)
             || name.split('/').any(|part| part == "." || part == ".."))
@@ -916,7 +930,7 @@ fn validate_entry(node: &Value, root: &str, scope: &str, grouping: &str) -> Resu
     } else if node["parent"].as_u64().is_none_or(|parent| parent >= id)
         || name.is_empty()
         || (!filesystem_root && (name.len() > if grouping == "users" { 2048 } else { 255 } || name.contains('\0') || (grouping != "users" && name.contains('/'))))
-        || (grouping == "users" && node["parent"] != 0 && (!name.starts_with('/') || name.chars().any(char::is_control) || name.split('/').any(|p| p == "." || p == "..")))
+        || (grouping == "users" && node["parent"] != 0 && (!(name.starts_with('/') || windows_drive_root(name)) || name.chars().any(char::is_control) || name.split('/').any(|p| p == "." || p == "..")))
         || name == "."
         || name == ".."
     {
@@ -937,6 +951,7 @@ struct Output {
     scope: String,
     grouping: String,
     owner_uid: Option<u32>,
+    owner_sid: Option<String>,
     storage_checked_at: Instant,
     storage_stop: Option<&'static str>,
     live: Option<live::Job>,
@@ -958,6 +973,7 @@ impl Output {
             scope: request.scope.clone(),
             grouping: request.grouping.clone(),
             owner_uid: request.owner_uid,
+            owner_sid: request.owner_sid.clone(),
             storage_checked_at: Instant::now() - Duration::from_secs(3),
             storage_stop: None,
         }
@@ -1012,7 +1028,7 @@ impl Output {
                 Some("metadata") if !self.authenticated => {
                     if (value["platform"]=="windows")!=self.windows{return Err(OperationsError::ssh("扫描平台不匹配"));}
                     validate_identity(&value, &self.root, &self.mode, &self.username)?;
-                    if value["scope"] != self.scope || value["grouping"].as_str().unwrap_or("directory") != self.grouping || value["owner_uid"] != json!(self.owner_uid) {
+                    if value["scope"] != self.scope || value["grouping"].as_str().unwrap_or("directory") != self.grouping || value["owner_uid"] != json!(self.owner_uid) || value["owner_sid"] != json!(self.owner_sid) {
                         return Err(OperationsError::ssh("扫描范围不匹配"));
                     }
                     if let Some(job) = &self.live {
@@ -1055,7 +1071,7 @@ impl Output {
                     }
                 }
                 Some("progress") if self.last_progress.elapsed() >= Duration::from_secs(1) => {
-                    let progress = json!({"grouping":self.grouping,"owner_uid":self.owner_uid,"estimated_percent":value["estimated_percent"].as_f64().filter(|n|n.is_finite()).map(|n|n.clamp(0.0,99.9)),"visited":value["visited"].as_u64().unwrap_or(0),
+                    let progress = json!({"grouping":self.grouping,"owner_uid":self.owner_uid,"owner_sid":self.owner_sid,"estimated_percent":value["estimated_percent"].as_f64().filter(|n|n.is_finite()).map(|n|n.clamp(0.0,99.9)),"visited":value["visited"].as_u64().unwrap_or(0),
                         "errors":value["errors"].as_u64().unwrap_or(0),"elapsed_seconds":value["elapsed_seconds"].as_f64().unwrap_or(0.0)});
                     if let Some(job) = &self.live {
                         job.lock()
@@ -1072,7 +1088,7 @@ impl Output {
                     validate_identity(&value, &self.root, &self.mode, &self.username)?;
                     if value["paged"] != true
                         || value["scope"] != self.scope
-                        || value["owner_uid"] != json!(self.owner_uid)
+                        || value["owner_uid"] != json!(self.owner_uid) || value["owner_sid"] != json!(self.owner_sid)
                         || value["grouping"].as_str().unwrap_or("directory") != self.grouping
                         || value["detail_level"] != if self.grouping == "users" { "users" } else { "directories" }
                         || value["saved_directories"].as_u64() != Some(self.next_id)
@@ -1149,7 +1165,7 @@ fn execute(
         }
         if target.platform.is_windows(){
             use base64::Engine;
-            let value=json!({"path":request.path,"scope":request.scope,"mode":request.mode,"seconds":request.seconds,"max_entries":request.max_entries,"approved_sensitive":request.sensitive_authorized});
+            let value=json!({"path":request.path,"scope":request.scope,"mode":request.mode,"grouping":request.grouping,"owner_sid":request.owner_sid,"seconds":request.seconds,"max_entries":request.max_entries,"approved_sensitive":request.sensitive_authorized});
             let script=format!("& {{\n$request='{}' | ConvertFrom-Json\n{}\n}}\n",value.to_string().replace('\'',"''"),include_str!("../../deploy/windows/scan-disk-space.ps1"));
             let encoded=base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
             channel.write_all(encoded.as_bytes()).and_then(|()|channel.write_all(b"\n")).map_err(|_|OperationsError::ssh("Windows 扫描脚本传输失败"))?;
@@ -1514,6 +1530,12 @@ mod tests {
             "allocated":4096,"apparent":20,"files":1,"directories":0,"issue":null,"incomplete":false,"mtime":0});
         assert!(validate_entry(&disk, "/", "all_local", "users").is_ok());
         assert!(validate_entry(&disk, "/", "all_local", "directory").is_err());
+        disk["name"] = json!("C:/");
+        assert!(validate_entry(&disk, "/", "all_local", "users").is_ok());
+        assert!(valid_owner_sid("S-1-5-21-100-200-300-1001"));
+        for invalid in ["S-1-5-", "S-1-05-18", "S-1-5-+18", "S-1-5-4294967296", "1001"] {
+            assert!(!valid_owner_sid(invalid));
+        }
         disk["name"] = json!("/data/../other");
         assert!(validate_entry(&disk, "/", "all_local", "users").is_err());
     }

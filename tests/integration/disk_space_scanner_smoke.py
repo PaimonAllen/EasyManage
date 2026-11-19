@@ -16,6 +16,29 @@ for kind, original in zip(('net', 'mnt'), sys.argv[1:]):
 assert any(line.split()[4] == '/tmp' and ' - tmpfs ' in line for line in Path('/proc/self/mountinfo').read_text().splitlines())
 module = runpy.run_path('deploy/linux/operations/scan-disk-space.py')
 scan = module['scan']
+parent_priority = (os.getpriority(os.PRIO_PROCESS,0),os.sched_getscheduler(0))
+priority_probe = subprocess.run(['python3','-I','-B','-c',
+    "import os,runpy; m=runpy.run_path('deploy/linux/operations/scan-disk-space.py'); m['lowest_priority'](); print(os.getpriority(os.PRIO_PROCESS,0),os.sched_getscheduler(0))"],
+    capture_output=True,text=True,check=True)
+assert priority_probe.stdout.strip() == '19 5', priority_probe.stdout
+assert (os.getpriority(os.PRIO_PROCESS,0),os.sched_getscheduler(0)) == parent_priority
+print('PASS scanner uses CPU idle scheduling and nice 19 without lowering the parent')
+priority_refusal = """
+import json,os,pwd,runpy,sys
+from unittest.mock import Mock,patch
+module=runpy.run_path('deploy/linux/operations/scan-disk-space.py')
+main=module['main']
+source_scan=Mock(side_effect=AssertionError('must not read source after priority failure'))
+main.__globals__['scan']=source_scan
+sys.argv=['scanner',json.dumps({'path':'/tmp/private-fixture','mode':'full' if os.geteuid()==0 else 'basic','username':pwd.getpwuid(os.geteuid()).pw_name,'seconds':0})]
+with patch('os.sched_setscheduler',side_effect=PermissionError('synthetic priority refusal')):
+    try:main()
+    except PermissionError:pass
+    else:raise AssertionError('priority refusal must abort scan')
+source_scan.assert_not_called()
+"""
+subprocess.run(['python3','-I','-B','-c',priority_refusal],check=True)
+print('PASS priority failure refuses traversal instead of continuing with ordinary CPU priority')
 with tempfile.TemporaryDirectory(dir='/tmp') as temporary:
     root = Path(temporary)
     (root/'alpha').mkdir()

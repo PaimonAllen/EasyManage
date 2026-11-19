@@ -24,7 +24,7 @@ export function SensitiveScanDialog({nodeId,hostname,platform="linux",request,on
   }
   return <dialog ref={dialog} className="credentials-dialog sensitive-scan" aria-label="敏感范围扫描确认" onCancel={e=>{if(busy)e.preventDefault();else onClose();}}>
     <div className="dialog-title"><h2>{review?"再次确认只读扫描":"管理员确认敏感范围"}</h2><button type="button" className="icon-button" disabled={busy} onClick={onClose} aria-label="关闭">×</button></div>
-    <p><strong>{hostname}</strong> · {request.scope==="all_local"?"全部本地磁盘":request.path}{request.grouping==="users"?request.owner_uid!==undefined?` · 统计用户 UID ${request.owner_uid}`:" · 统计全部用户":""}</p>
+    <p><strong>{hostname}</strong> · {request.scope==="all_local"?"全部本地磁盘":request.path}{request.grouping==="users"?request.owner_sid?` · 统计用户 SID ${request.owner_sid}`:request.owner_uid!==undefined?` · 统计用户 UID ${request.owner_uid}`:" · 统计全部用户":""}</p>
     {!review?<><p className="notice">此范围涉及顶层目录或系统目录。先验证本机管理员身份，再由平台检查固定扫描指令；通过后仍需再次确认才会开始。</p><AdminCredentialFields auth={auth} disabled={busy} platform={platform}/></>:<>
       <p className="notice notice--success">管理员已验证，扫描指令安全检查已通过。尚未启动扫描。</p>
       <p>执行身份：{review.mode==="full"?platform==="windows"?"管理员":"root":"原 SSH 普通用户"} · {review.storage==="realtime"?"实时扫描":"全量快照"}</p>

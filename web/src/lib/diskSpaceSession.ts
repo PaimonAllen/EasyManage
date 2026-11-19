@@ -3,7 +3,7 @@ import type {SpaceBasis,SpaceSort} from "./diskSpace";
 const KEY="easymanage.disk-space.session.v1";
 export const SESSION_TTL=24*60*60*1000;
 export interface MachineSession {
-  userUid?:number|null;grouping?:SpaceGrouping;storage:SpaceStorage;scans:Partial<Record<SpaceStorage|`users:${SpaceStorage}`,string>>;path:string;customPath:boolean;
+  userSid?:string;userUid?:number|null;grouping?:SpaceGrouping;storage:SpaceStorage;scans:Partial<Record<SpaceStorage|`users:${SpaceStorage}`,string>>;path:string;customPath:boolean;
   scope:"directory"|"disk"|"all_local";diskKey:string;seconds:number;maxEntries:number;
 }
 export interface SpaceViewSession {treemapCollapsed?:boolean;directory:number;basis:SpaceBasis;sort:SpaceSort;ascending:boolean;search:string;offset:number;expanded:number[];linked?:number[]}
@@ -30,6 +30,7 @@ export function rememberSpaceNode(node:string):void {update(s=>{s.node=node;});}
 export function readMachineSession(node:string):MachineSession|undefined {
   const value=readSpaceSession()?.machines[node];
   if(!value||(value.grouping!==undefined&&!["directory","users"].includes(value.grouping))||!["snapshot","realtime"].includes(value.storage)||!["directory","disk","all_local"].includes(value.scope)
+    ||(value.userSid!==undefined && (typeof value.userSid!=="string" || !/^S-1-\d+(?:-\d+){1,15}$/.test(value.userSid)))
     ||(value.userUid!==undefined&&value.userUid!==null&&(!Number.isInteger(value.userUid)||value.userUid<0||value.userUid>=4294967295))
     ||typeof value.path!=="string"||value.path.length>2048||typeof value.customPath!=="boolean"
     ||typeof value.diskKey!=="string"||typeof value.scans!=="object"||!value.scans

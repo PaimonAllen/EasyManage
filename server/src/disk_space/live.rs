@@ -23,7 +23,7 @@ impl LiveScan {
         let now = Instant::now();
         Self {
             node,
-            summary: json!({"id":id,"mode":request.mode,"scope":request.scope,"grouping":request.grouping,"owner_uid":request.owner_uid,
+            summary: json!({"id":id,"mode":request.mode,"scope":request.scope,"grouping":request.grouping,"owner_uid":request.owner_uid,"owner_sid":request.owner_sid,
                 "storage":"realtime","root_path":request.path,"status":"running",
                 "started_at":Utc::now(),"finished_at":null,"progress":{},"message":""}),
             metadata: Value::Null,

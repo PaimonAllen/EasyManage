@@ -44,6 +44,17 @@ $entries=@($normal.frames|Where-Object type -EQ entries|ForEach-Object{$_.nodes}
 if(@($entries|Where-Object kind -NE directory).Count){throw 'Non-directory entry emitted'}
 if(@($entries|Where-Object{$_.id -eq 1 -and $_.name -eq 'unicode-子目录'}).Count -lt 1){throw 'Unicode directory name did not round-trip'}
 if($result.nodes[0].apparent -lt 3072 -or $result.nodes[0].apparent -ge 65536){throw 'Hardlink or excluded-junction contents counted incorrectly'}
+# Use a single isolated directory to exercise the same ownership traversal as all fixed drives.
+$owner=(Get-Acl -LiteralPath (Join-Path $fixture 'one.bin')).GetOwner([Security.Principal.SecurityIdentifier]).Value
+$byOwner=$request.Clone();$byOwner.grouping='users';$byOwner.owner_sid=$owner
+$owned=Invoke-Scanner 'scan-owners' $byOwner
+$row=@($owned.frames|Where-Object type -EQ result)[-1]
+if($owned.exit -ne 0 -or $row.grouping -ne 'users' -or $row.owner_sid -ne $owner -or $row.nodes[0].files -ne 2 -or $row.hardlinks -ne 1 -or $row.saved_directories -ne 3){throw 'Owner filtering, drive grouping or hardlink deduplication failed'}
+if($owned.raw -match 'unicode-子目录|one\.bin|two\.bin'){throw 'Owner summary disclosed entry names'}
+$byOwner.owner_sid='S-1-5-21-1-2-3-1001'
+$absent=Invoke-Scanner 'scan-absent-owner' $byOwner
+$row=@($absent.frames|Where-Object type -EQ result)[-1]
+if($absent.exit -ne 0 -or $row.nodes[0].files -ne 0 -or $row.nodes[0].allocated -ne 0){throw 'Other owners were attributed to selected SID'}
 $limitedRequest=$request.Clone();$limitedRequest.max_entries=1
 $limited=Invoke-Scanner 'scan-limited' $limitedRequest
 $limitedResult=@($limited.frames|Where-Object type -EQ result)[-1]
@@ -57,4 +68,4 @@ if($denied.exit -eq 0){throw 'Administrator token accepted as Basic'}
 $linked=$request.Clone();$linked.path=(Join-Path $fixture 'excluded-junction').Replace('\','/')
 $deniedLink=Invoke-Scanner 'scan-denied-link' $linked
 if($deniedLink.exit -eq 0){throw 'Junction root accepted'}
-@{checks=8;normal=@{status=$result.status;files=$result.nodes[0].files;directories=$result.saved_directories;hardlinks=$result.hardlinks;reparse_points=$result.symlinks;apparent=$result.nodes[0].apparent};entry_budget=$limitedResult.reason;cancellation=$cancelledResult.status;privilege_mismatch_rejected=($denied.exit -ne 0);junction_root_rejected=($deniedLink.exit -ne 0);business_paths_scanned=$false}|ConvertTo-Json -Depth 6 -Compress
+@{checks=10;normal=@{status=$result.status;files=$result.nodes[0].files;directories=$result.saved_directories;hardlinks=$result.hardlinks;reparse_points=$result.symlinks;apparent=$result.nodes[0].apparent};entry_budget=$limitedResult.reason;cancellation=$cancelledResult.status;privilege_mismatch_rejected=($denied.exit -ne 0);junction_root_rejected=($deniedLink.exit -ne 0);business_paths_scanned=$false}|ConvertTo-Json -Depth 6 -Compress

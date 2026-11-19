@@ -27,6 +27,10 @@ PowerShell inventory reads CIM/registry/service/network/account/NTFS metadata on
 
 Directory analysis streams directory summaries only. It uses handle-based native allocation/identity metadata, deduplicates hard links, supports cancellation/time/entry budgets and skips reparse points. UNC/network drives are not scanned. Windows local account management protects built-in/current/admin/active users; newly created accounts are disabled until authentication is configured separately. Deletion retains profile files.
 
+Windows directory and owner scans use the same native handle and metadata traversal. Owner summaries use full SIDs, count hard links once and group usage by owner and fixed drive. Filtering supports one SID or all owners. Access failures leave partial results. Whole-machine scans use the existing administrator review.
+
+Windows reports OS-provided CPU frequencies and socket topology, identified CPU package sensors from an existing LibreHardwareMonitor/OpenHardwareMonitor provider, and SSD temperatures from storage reliability counters where available. Programming inventory checks local PATH and bounded installation and profile locations without running tools. Permission observations include UAC, Secure Boot and Defender status. Windows process I/O counters cover logical I/O. A private unlimited Windows Job provides Agent-family CPU accounting and member private committed memory when available.
+
 ## Build and verification
 
 On the Linux build host, install the Rust `x86_64-pc-windows-gnu` target and provide an x64 MinGW compiler. `scripts/build-windows-agent.sh --check` checks Windows code; `--release` builds `target/x86_64-pc-windows-gnu/release/easymanage-agent.exe`; `--release --publish` stages a candidate without changing running services. An extracted compiler may be kept under ignored `third_party/windows-build/root`, avoiding production package installation.

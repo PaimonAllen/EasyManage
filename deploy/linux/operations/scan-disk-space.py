@@ -550,6 +550,13 @@ class ScanControl:
         return self.stopped[0]
 
 
+def lowest_priority():
+    # These settings affect only this dedicated scanner, never the Agent or
+    # its SSH parent. Failure aborts before reading any source directories.
+    os.setpriority(os.PRIO_PROCESS, 0, 19)
+    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+
+
 def main():
     request = json.loads(sys.argv[1])
     mode = request['mode']
@@ -559,7 +566,7 @@ def main():
         raise ValueError('identity_mismatch')
     resource.setrlimit(resource.RLIMIT_AS, (256*1024*1024, 256*1024*1024))
     resource.setrlimit(resource.RLIMIT_NOFILE, (192, 192))
-    os.nice(19)
+    lowest_priority()
     stop = [False]
     signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
     signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))

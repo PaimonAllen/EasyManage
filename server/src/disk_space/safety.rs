@@ -64,11 +64,11 @@ pub(super) fn normalize(target: &Target, request: &mut Request) -> Result<(), Op
         request.path = request.path.replace('\\', "/");
     }
     validate(request)?;
-    if target.platform.is_windows() && request.grouping == "users" {
-        return Err(OperationsError::bad_request("按用户占用扫描目前支持 Linux 机器"));
+    if (target.platform.is_windows() && request.owner_uid.is_some()) || (!target.platform.is_windows() && request.owner_sid.is_some()) {
+        return Err(OperationsError::bad_request("用户标识与机器平台不匹配"));
     }
     if target.platform.is_windows() {
-        if request.scope != "all_local" && !valid_windows_path(&request.path) {
+        if request.scope != "all_local" && !valid_windows_path(&request.path) && !windows_drive_root(&request.path) {
             return Err(OperationsError::bad_request(
                 "Windows 扫描需要本地磁盘绝对路径",
             ));
@@ -104,7 +104,7 @@ fn binding(target: &Target, request: &Request, browser: &str) -> Result<String, 
     let keys = std::fs::read(&target.known_hosts).map_err(|_| OperationsError::registry())?;
     let data = json!({"target":target,"keys":hex::encode(Sha256::digest(keys)),"scanner":scanner_hash(target),
         "browser":crate::api::hash_token(browser),"path":request.path,"scope":request.scope,"mode":request.mode,
-        "storage":request.storage,"grouping":request.grouping,"owner_uid":request.owner_uid,"seconds":request.seconds,"max_entries":request.max_entries,"viewer":request.viewer});
+        "storage":request.storage,"grouping":request.grouping,"owner_uid":request.owner_uid,"owner_sid":request.owner_sid,"seconds":request.seconds,"max_entries":request.max_entries,"viewer":request.viewer});
     Ok(hex::encode(Sha256::digest(data.to_string().as_bytes())))
 }
 fn browser_token(
@@ -223,7 +223,7 @@ pub(super) async fn review(
     }
     Ok(response(
         json!({"review_token":id,"expires_at":Utc::now()+chrono::Duration::minutes(5),"path":request.path,"scope":request.scope,
-      "mode":request.mode,"storage":request.storage,"grouping":request.grouping,"owner_uid":request.owner_uid,"script_sha256":scanner_hash(&target),"read_only":true,
+      "mode":request.mode,"storage":request.storage,"grouping":request.grouping,"owner_uid":request.owner_uid,"owner_sid":request.owner_sid,"script_sha256":scanner_hash(&target),"read_only":true,
       "checks":["当前浏览器已获得本机管理员授权","目标来自可信机器清单，并绑定 SSH 主机密钥","使用平台内置只读扫描器，未接受自定义命令","绝对路径、扫描范围、时间与条目参数校验通过","路径仅作为转义后的数据传入，不拼接为可执行指令","确认绑定本机、当前浏览器及全部扫描参数，5 分钟内单次有效"],
       "runtime_checks":["实际执行身份校验","逐级拒绝符号链接或重解析点","本地文件系统和挂载标识复核","仅打开目录并读取元数据，不读取文件内容，不修改源文件"]}),
     ))
@@ -320,6 +320,18 @@ mod tests {
         request.owner_uid = Some(1001);
         assert_ne!(root_owner, binding(&target, &request, "browser-a").unwrap());
         request.owner_uid = None;
+        request.owner_sid = Some("S-1-5-18".into());
+        assert!(normalize(&target, &mut request).is_err());
+        target.platform = HostPlatform::Windows;
+        assert!(normalize(&target, &mut request).is_ok());
+        let selected_sid = binding(&target, &request, "browser-a").unwrap();
+        request.owner_sid = Some("S-1-5-32-544".into());
+        assert_ne!(selected_sid, binding(&target, &request, "browser-a").unwrap());
+        request.owner_uid = Some(1001);
+        assert!(normalize(&target, &mut request).is_err());
+        request.owner_uid = None;
+        request.owner_sid = None;
+        target.platform = HostPlatform::Linux;
         request.grouping = default_grouping();
         request.scope = "directory".into();
         request.seconds = 5;

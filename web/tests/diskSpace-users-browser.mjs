@@ -40,7 +40,7 @@ window.fetch=async(url,options={})=>{
  else throw Error('unexpected request '+url);
  return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
 };
-function Fixture(){const [mode,setMode]=useState('paged');const [revision,setRevision]=useState(1);window.bump=()=>{window.revision++;setRevision(window.revision);};return <main className="disk-explorer"><div>{['paged','legacy','users','machine'].map(m=><button id={'show-'+m} key={m} onClick={()=>setMode(m)}>{m}</button>)}</div><ScanBackNavigation>{mode==='paged'?<PagedSpaceVisualization nodeId="fixture" scanId="dirs" result={result} onChoosePath={()=>{}}/>:mode==='legacy'?<SpaceVisualization nodeId="fixture" scanId="legacy" result={{...result,paged:false,nodes:[root,disk,alpha,nested]}} onChoosePath={()=>{}}/>:mode==='users'?<UserSpaceVisualization nodeId="fixture" scanId="users" result={{...result,grouping:'users',detail_level:'users',nodes:[userRoot],revision}}/>:<DiskSpaceExplorer nodes={[{id:'machine',hostname:'fixture-host',os_name:'Linux',online:true,metrics:{privilege:{mode:'full',uid:0},users:[{username:'alice',uid:1001},{username:'bob',uid:1002}],disks:[],block_devices:[]}}]}/>}</ScanBackNavigation></main>;}
+function Fixture(){const [mode,setMode]=useState('paged');const [revision,setRevision]=useState(1);window.bump=()=>{window.revision++;setRevision(window.revision);};return <main className="disk-explorer"><div>{['paged','legacy','users','machine'].map(m=><button id={'show-'+m} key={m} onClick={()=>setMode(m)}>{m}</button>)}</div><ScanBackNavigation>{mode==='paged'?<PagedSpaceVisualization nodeId="fixture" scanId="dirs" result={result} onChoosePath={()=>{}}/>:mode==='legacy'?<SpaceVisualization nodeId="fixture" scanId="legacy" result={{...result,paged:false,nodes:[root,disk,alpha,nested]}} onChoosePath={()=>{}}/>:mode==='users'?<UserSpaceVisualization nodeId="fixture" scanId="users" result={{...result,grouping:'users',detail_level:'users',nodes:[userRoot],revision}}/>:<DiskSpaceExplorer nodes={[{id:'machine',hostname:'fixture-host',os_name:'Linux',online:true,metrics:{privilege:{mode:'full',uid:0},users:[{username:'alice',uid:1001},{username:'bob',uid:1002}],disks:[],block_devices:[]}},{id:'windows',hostname:'windows-fixture',os_name:'Windows',online:true,metrics:{privilege:{mode:'full',uid:4294967295,username:'SYSTEM',native:{platform:'windows',administrator:true,principal:'S-1-5-18'}},users:[{username:'Alice',uid:4294967295,native_id:'S-1-5-21-1-2-3-1001',home:'C:/Users/Alice'}],disks:[],block_devices:[]}}]}/>}</ScanBackNavigation></main>;}
 createRoot(document.getElementById('root')).render(<Fixture/>);
 `;
 const server=await createServer({configFile:false,root:fileURLToPath(new URL('..',import.meta.url)),cacheDir:'/tmp/users-vite',plugins:[{name:'users-fixture',resolveId(id){if(id.endsWith('/users-fixture.tsx'))return '/tmp/users-fixture.tsx';},load(id){if(id==='/tmp/users-fixture.tsx')return fixture;},configureServer(server){server.middlewares.use(async(req,res,next)=>{if(req.url!=='/users-fixture')return next();res.setHeader('Content-Type','text/html');res.end(await server.transformIndexHtml(req.url,'<!doctype html><html data-theme="dark"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/users-fixture.tsx"></script></body></html>'));});}},react()],server:{host:'127.0.0.1',port:0,watch:null}});
@@ -109,6 +109,22 @@ try{
  await page.getByRole('button',{name:'开始扫描',exact:true}).click();await page.getByRole('button',{name:'验证管理员并检查安全'}).click();await page.getByRole('checkbox').check();await page.getByRole('button',{name:'再次确认并开始扫描'}).click();
  await page.waitForFunction(()=>window.calls.some(c=>c.body?.confirmed===true));const start=await page.evaluate(()=>window.calls.find(c=>c.body?.confirmed===true).body);
  assert.equal(start.owner_uid,1001);assert.equal(start.grouping,'users');assert.equal(start.scope,'all_local');assert.equal(start.path,'/');assert.equal(start.storage,'realtime');assert.equal(start.review_token,'test-review');
+ await page.getByLabel('磁盘空间分析机器').selectOption('windows');
+ await modes.getByRole('button',{name:'实时按用户扫描',exact:true}).click();
+ await userPicker.selectOption('S-1-5-21-1-2-3-1001');
+ await page.getByRole('button',{name:'开始扫描',exact:true}).click();
+ await page.getByRole('button',{name:'验证管理员并检查安全'}).click();
+ await page.getByRole('checkbox').check();
+ await page.getByRole('button',{name:'再次确认并开始扫描'}).click();
+ await page.waitForFunction(()=>window.calls.some(c=>c.body?.confirmed && c.url.includes('/windows/')));
+ const windowsCalls=await page.evaluate(()=>window.calls.filter(c=>c.url.includes('/windows/')&&(c.url.endsWith('/review')||c.body?.confirmed)));
+ assert.equal(windowsCalls.length,2);
+ for(const {body} of windowsCalls){
+   assert.equal(body.owner_sid,'S-1-5-21-1-2-3-1001');
+   assert.equal(body.owner_uid,undefined);
+   assert.equal(body.scope,'all_local');
+ }
+ console.log('PASS Windows local SID survives administrator review and confirmed scan start');
  assert.equal(errors.length,0,errors.join('\n'));
  console.log('PASS selected UID 1001 is bound to review/start, root UID zero works and all selected-user scans remain realtime from /');
 }finally{await browser?.close();await server.close();}
