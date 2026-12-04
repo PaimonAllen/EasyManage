@@ -323,13 +323,13 @@ try {
   const props = { node: { metrics, online: true, cpu_logical_cores: 4 }, liveSamples: [], checkedAt: end };
   const html = renderToStaticMarkup(React.createElement(NodeCharts, props));
   assert.equal((html.match(/class="history-chart"/g) ?? []).length, 5);
-  assert.ok(html.includes('均频 — · 4 线程 · Load 0.20')&&!html.includes('均频 0.00 GHz'));
+  assert.ok(html.includes('—GHz@4T · Load 0.20')&&!html.includes('0.00GHz@4T'));
   const frequencyMetrics={...metrics,cpu_frequency:{collected_at:at,average_mhz:2800,minimum_mhz:800,maximum_mhz:4200,logical_cpus:4}};
   const withFrequency=renderToStaticMarkup(React.createElement(NodeCharts,{...props,node:{...props.node,metrics:frequencyMetrics}}));
-  assert.ok(withFrequency.includes('均频 2.80 GHz · 4 线程 · Load 0.20')&&withFrequency.includes('0.80–4.20 GHz')&&withFrequency.includes('30 秒缓存'));
+  assert.ok(withFrequency.includes('2.80GHz@4T · Load 0.20')&&withFrequency.includes('0.80–4.20 GHz')&&withFrequency.includes('30 秒缓存'));
   const staleFrequency=renderToStaticMarkup(React.createElement(NodeCharts,{...props,node:{...props.node,metrics:{...frequencyMetrics,cpu_frequency:{...frequencyMetrics.cpu_frequency,collected_at:new Date(end-91_000).toISOString()}}}}));
-  assert.ok(staleFrequency.includes('均频 — · 4 线程')&&!staleFrequency.includes('均频 2.80 GHz'));
-  console.log('PASS cached CPU frequency appears before threads/load, with range tooltip and unknown/stale data left empty');
+  assert.ok(staleFrequency.includes('—GHz@4T')&&!staleFrequency.includes('2.80GHz@4T'));
+  console.log('PASS CPU frequency and threads use GHz@T, with range tooltip and a placeholder for missing or stale frequency');
   assert.equal((html.match(/stroke="var\(--chart-blue\)"/g) ?? []).length, 3);
   assert.equal((html.match(/class="history-chart__thermal-max"/g) ?? []).length, 3);
   assert.equal((html.match(/class="history-chart__thermal-min"/g) ?? []).length, 3);
@@ -469,7 +469,7 @@ try {
   assert.equal((collapsedCpus.match(/class="history-chart"/g)??[]).length,5);
   const cpuExpanded=renderToStaticMarkup(React.createElement(NodeCharts,{...props,node:multiCpuNode,cpuExpanded:true,gpuExpanded:false}));
   assert.equal((cpuExpanded.match(/class="history-chart"/g)??[]).length,7);
-  assert.ok(cpuExpanded.includes('CPU 0')&&cpuExpanded.includes('CPU 1')&&cpuExpanded.includes('Socket 0')&&cpuExpanded.includes('96 线程 / 48 核'));
+  assert.ok(cpuExpanded.includes('CPU 0')&&cpuExpanded.includes('CPU 1')&&cpuExpanded.includes('Socket 0')&&cpuExpanded.includes('2.80GHz@96T / 48 核'));
   const bothExpanded=renderToStaticMarkup(React.createElement(NodeCharts,{...props,node:multiCpuNode,cpuExpanded:true,gpuExpanded:true}));
   assert.equal((bothExpanded.match(/class="history-chart"/g)??[]).length,11);
   const singleSocket=renderToStaticMarkup(React.createElement(NodeCard,{...cardProps,node:{...multiCpuNode,metrics:{...multiCpuNode.metrics,cpu_sockets:[sockets[0]]}}}));
@@ -591,8 +591,8 @@ try {
     "offline configured targets remain operable when node snapshots are unavailable");
   console.log("PASS emergency restart controls remain visible and Agent action enabled without node data");
   const { Storage } = await server.ssrLoadModule("/src/pages/Storage.tsx");
-  const mounted = (mount_point, available_bytes) => ({
-    name: "/dev/nvme0n1p5", mount_point, file_system: "ext4", total_bytes: 1000,
+  const mounted = (mount_point, available_bytes, name = "/dev/nvme0n1p5") => ({
+    name, mount_point, file_system: "ext4", total_bytes: 1000,
     available_bytes, read_bytes_per_second: 0, written_bytes_per_second: 0,
   });
   const storagePage = renderToStaticMarkup(React.createElement(Storage, { nodes: [{
@@ -601,9 +601,10 @@ try {
       block_devices: [{ ...devices[0], children: [partition] }, devices[1]],
       collection_issues: [{ component: "disk", message: "Synthetic read-only fixture" }],
       disks: [mounted("/", 99), mounted("/var/lib/easymanage-agent", 99),
-        mounted("/data/at-90", 100), mounted("/data/normal", 500),
-        mounted("/data/low", 810), mounted("/data/at-20", 800),
-        mounted("/data/medium", 450), mounted("/data/invalid", 1100)],
+        mounted("/data/at-90", 100, "/dev/sda1"), mounted("/data/normal", 500, "/dev/sdb1"),
+        mounted("/data/low", 810, "/dev/sdc1"), mounted("/data/at-20", 800, "/dev/sdd1"),
+        mounted("/data/medium", 450, "/dev/sde1"), mounted("/data/invalid", 1100, "/dev/sdf1"),
+        mounted("/data/high", 25, "/dev/sdg1")],
     },
   }] }));
   assert.match(storagePage, /<span class="storage-snapshot-ages"><span class="snapshot-age[^"]*"[^>]*>磁盘采集于 [\s\S]*?<\/span><span class="snapshot-age[^"]*"[^>]*>尚未收到清单快照<\/span><\/span>/,
@@ -624,11 +625,14 @@ try {
   assert.ok(css.includes('.storage-topology-toolbar__actions { display: flex; gap: 6px;'));
   assert.ok(css.includes('.storage-topology-toolbar .section-title { flex: 0 0 auto;'),
     "expand and collapse controls stay next to the topology title");
-  assert.match(storagePage, /<details class="storage-mounted-section" open=""><summary class="storage-mounted-toggle"><h3 class="section-title">已挂载文件系统与 I\/O<\/h3><\/summary><div class="table-scroll"><table class="storage-table">/);
+  assert.match(storagePage, /<details class="storage-mounted-section" open=""><summary class="storage-mounted-toggle"><h3 class="section-title">已挂载文件系统与 I\/O<\/h3><\/summary><div class="storage-mounted-actions"><label class="storage-shared-switch"><span>共享空间只显示一次<\/span><input[^>]*role="switch"[^>]*checked=""[^>]*><\/label><\/div><div class="table-scroll"><table class="storage-table">/);
   assert.match(storagePage, /<\/table><\/div><details class="collection-notes">[\s\S]*?<\/details><\/details>/,
     "table and storage collection notes belong to the collapsible section");
   assert.ok(css.includes('.storage-mounted-section:not([open]) .storage-mounted-toggle::after'));
   assert.ok(css.includes('.storage-mounted-toggle:focus-visible'));
+  assert.ok(storagePage.includes('<strong>/</strong>')
+    && storagePage.includes('<code>/var/lib/easymanage-agent</code>')
+    && !storagePage.includes('<strong>/var/lib/easymanage-agent</strong>'));
   assert.equal((storagePage.match(/class="meter__fill meter__fill--storage"/g) ?? []).length, 7);
   const boot={...partition,name:'boot-fixture',path:'/dev/boot-fixture',partition_label:'EFI System Partition',mount_points:['/boot/efi']};
   const nfs={name:'10.0.0.1:/export',mount_point:'/nfs',file_system:'nfs4',total_bytes:0,available_bytes:0,read_bytes_per_second:null,written_bytes_per_second:null,
@@ -722,7 +726,7 @@ try {
   for (const label of ["处理器", "主板", "内存", "显卡", "显示器", "磁盘", "声卡", "网卡"]) {
     assert.ok(hardwarePanel.includes(`<dt>${label}</dt>`));
   }
-  assert.ok(hardwarePanel.includes("每天更新一次") && hardwarePanel.includes("未检测到或暂不可读取")
+  assert.ok(hardwarePanel.includes("每 24 小时更新一次") && hardwarePanel.includes("未检测到或暂不可读取")
     && hardwarePanel.includes("EDID unavailable") && hardwarePanel.includes("2 × 32 GiB DDR5"));
   const oldHardware = renderToStaticMarkup(React.createElement(HardwareDetailsContent, { node: { online: true, metrics: {} } }));
   assert.ok(oldHardware.includes("尚未收到设备详情"));
@@ -730,7 +734,13 @@ try {
     node: { online: false, metrics: { hardware_details: hardware } },
   }));
   assert.ok(staleHardware.includes("历史快照"));
-  console.log("PASS daily hardware details categories, missing hardware, old Agents and offline timestamps");
+  const expiredHardware = renderToStaticMarkup(React.createElement(HardwareDetailsContent, {
+    node: { online: true, metrics: { hardware_details: {
+      ...hardware, collected_at: new Date(Date.now() - 24 * 60 * 60 * 1_000).toISOString(),
+    } } },
+  }));
+  assert.ok(expiredHardware.includes("历史快照"));
+  console.log("PASS daily hardware details categories, missing hardware, old Agents and stale timestamps");
   const { AiTools } = await server.ssrLoadModule("/src/pages/AiTools.tsx");
   const aiPage = renderToStaticMarkup(React.createElement(AiTools, { nodes: [{
     id: "ai-fixture", hostname: "ai-host", online: true, metrics: {
@@ -850,7 +860,10 @@ try {
   console.log("PASS password/key authentication selector, masked password/passphrase and non-displaying private-key upload");
   const savedDialog=renderToStaticMarkup(React.createElement(MachineSshDialog,{machine:{node_id:"fixture",hostname:"Fixture SSH",username:"fixture",host:"10.222.0.9",port:22,saved_credentials_usable:true},onClose:()=>{},onDone:()=>{}}));
   assert.ok(savedDialog.includes("使用平台已加密保存")&&!savedDialog.includes('type="password"')&&!savedDialog.includes('type="file"'));
-  assert.ok(savedDialog.includes("AES-256-GCM")&&savedDialog.includes("每 60 秒")&&savedDialog.includes("最多 3 次"));
+  assert.ok(savedDialog.includes("AES-256-GCM"));
+  assert.ok(savedDialog.includes("SSH 端口或握手异常时每分钟再次检查"));
+  assert.ok(savedDialog.includes("鉴权失败、指纹变化会停止自动重连"));
+  assert.ok(savedDialog.includes("其他恢复错误累计 3 次后可手动重连"));
   assert.ok(savedDialog.includes("删除平台保存的凭据")&&savedDialog.includes("手动断开不会自动恢复"));
   console.log("PASS saved SSH credential reuse without secret fields, encrypted storage notices and bounded retry controls");
   const redeployProps={machine:{node_id:"original-fixture-uuid",hostname:"Original SSH fixture",username:"tester",host:"10.222.0.9",port:2222,deployment_mode:"full",connection_mode:"ssh",saved_credentials_usable:true},onClose:()=>{},onStarted:()=>{}};

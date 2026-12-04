@@ -2,6 +2,8 @@ import { useEffect, useId, useRef } from "react";
 import type { HardwareDetails, NodeSummary } from "../types/monitoring";
 import { formatDate } from "../lib/format";
 
+const HARDWARE_REFRESH_MS = 24 * 60 * 60 * 1_000;
+
 const CATEGORIES: [Exclude<keyof HardwareDetails, "collected_at" | "notes">, string][] = [
   ["processors", "处理器"], ["motherboard", "主板"], ["memory", "内存"],
   ["graphics", "显卡"], ["displays", "显示器"], ["disks", "磁盘"],
@@ -11,9 +13,10 @@ const CATEGORIES: [Exclude<keyof HardwareDetails, "collected_at" | "notes">, str
 export function HardwareDetailsContent({ node }: { node: NodeSummary }) {
   const details = node.metrics?.hardware_details;
   if (!details) return <p className="hint">尚未收到设备详情。请在 Agent 管理中更新该节点 Agent；首次采集后会在这里展示。</p>;
-  const stale = !node.online || Date.now() - Date.parse(details.collected_at) > 86_400_000 + 60_000;
+  const age = Date.now() - Date.parse(details.collected_at);
+  const stale = !node.online || !Number.isFinite(age) || age >= HARDWARE_REFRESH_MS;
   return <>
-    <p className={`snapshot-age ${stale ? "snapshot-age--stale" : ""}`}>硬件采集于 {formatDate(details.collected_at)} · 每天更新一次{stale ? " · 历史快照" : ""}</p>
+    <p className={`snapshot-age ${stale ? "snapshot-age--stale" : ""}`}>硬件采集于 {formatDate(details.collected_at)} · 每 24 小时更新一次{stale ? " · 历史快照" : ""}</p>
     <dl className="hardware-details-list">
       {CATEGORIES.map(([key, label]) => <div key={key}>
         <dt>{label}</dt>

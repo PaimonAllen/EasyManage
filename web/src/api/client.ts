@@ -302,7 +302,7 @@ export interface UserOperation {
   confirmation?: string;
 }
 
-async function readResponse<T>(response: Response): Promise<T> {
+export async function readResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let message = `平台接口异常（HTTP ${response.status}）`;
     try {

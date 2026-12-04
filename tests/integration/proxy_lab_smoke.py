@@ -87,7 +87,7 @@ def exercise(root,url,context,require):
         r=subprocess.run(['/usr/lib/postgresql/18/bin/psql','-XAt','-h','127.0.0.1','-p','55432','-U','smoke','-d','easymanage_smoke','-v','ON_ERROR_STOP=1','-c',sql],capture_output=True,text=True,timeout=10)
         assert r.returncode==0,'Private proxy fixture SQL failed';return r.stdout.strip()
     status=request()[1]
-    require(len(status['providers'])==8 and sum(p['api'] for p in status['providers'])==3 and status['check_seconds']==180,'eight reputation sources expose verified API capability and a three-minute platform schedule')
+    require(len(status['providers'])==8 and sum(p['api'] for p in status['providers'])==4 and next(p for p in status['providers'] if p['id']=='netcoffee')['scope']=='ingress' and status['check_seconds']==180,'eight reputation sources expose verified API capability and a three-minute platform schedule')
     yaml="proxies:\n - {name: 'US fixture', type: ss, server: 8.8.8.8, port: 443, cipher: aes-128-gcm, password: fixture-only-proxy-secret}\n - {name: '日本 fixture', type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: fixture-only-proxy-secret}\n"
     payload={'name':'Private YAML fixture','filename':'original-provider.yaml','yaml':yaml,'enable':False}
     require(request('/profiles','POST',payload,origin='https://foreign.invalid')[0]==403,'proxy imports reject cross-origin requests')
@@ -425,6 +425,14 @@ def exercise_delete(root,request,db,retained,yaml,require):
     # Delete while an explicit reputation job is selecting its isolated proxy.
     scored=request('/profiles','POST',{'name':'Delete score fixture','yaml':yaml.replace('port: 443','port: 459'),'enable':False})[1]
     score_id=scored['id'];score_nodes=request('/profiles/'+score_id)[1]['nodes'];score_ids=[n['id'] for n in score_nodes]
+    manual_node=next(n for n in score_nodes if n['ingress_ip']=='8.8.8.8')
+    other_node=next(n for n in score_nodes if n['id']!=manual_node['id'])
+    manual={'ip':manual_node['ingress_ip'],'scope':'ingress','raw_score':61,'direction':'purity',
+            'observed_at':datetime.now(timezone.utc).isoformat(),'expected_revision':1}
+    require(request('/nodes/'+manual_node['id']+'/scores/netcoffee','PUT',manual)[0]==200,
+        'Net.Coffee manual evidence is tied to the ingress address')
+    require(request('/nodes/'+manual_node['id']+'/scores/ippure','PUT',manual)[0]==400,
+        'other providers cannot record ingress evidence')
     code,job=request('/profiles/'+score_id+'/score','POST',{'node_ids':score_ids});assert code==200,job
     deadline=time.monotonic()+5
     while time.monotonic()<deadline:
@@ -432,6 +440,11 @@ def exercise_delete(root,request,db,retained,yaml,require):
         if any(e['event']=='start' and set(e['nodes'])==set(score_ids) for e in events):break
         time.sleep(.02)
     require(any(e['event']=='start' and set(e['nodes'])==set(score_ids) for e in events),'a manual reputation job starts only after the explicit scoring request')
+    scored={n['id']:next(s for s in n['scores'] if s['provider']=='netcoffee') for n in request('/profiles/'+score_id)[1]['nodes']}
+    require(scored[manual_node['id']]['method']=='ingress_manual' and scored[manual_node['id']]['purity']==61
+        and scored[other_node['id']]['method']=='ingress_api' and scored[other_node['id']]['ip']==other_node['ingress_ip']
+        and scored[other_node['id']]['purity'] is None,
+        'failed Net.Coffee lookups preserve a prior valid score for the same ingress and store failures separately from egress evidence')
     body={'expected_name':'Delete score fixture','expected_revision':1,'confirmation':'Delete score fixture'}
     assert request('/profiles/'+score_id,'DELETE',body)[0]==200
     deadline=time.monotonic()+4

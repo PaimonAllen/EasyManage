@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { Meter } from "../components/Meter";
 import { NodePanel } from "../components/NodePanel";
 import { BlockDeviceMap } from "../components/BlockDeviceMap";
+import { DiskBenchmark } from "../components/DiskBenchmark";
 import { DiskSpaceExplorer } from "../components/DiskSpaceExplorer";
 import {
   CollectionNotes,
@@ -13,7 +14,7 @@ import { PageHeading } from "../components/PageHeading";
 import { formatBytes, formatRate } from "../lib/format";
 import { setAllPartitionDetails } from "../lib/storageDisclosure";
 import { storageUsageOver90, storageUsagePercent } from "../lib/storageUsage";
-import {capacityKnown,isBootMount,isBootPartition,isNetworkStorage,sharedStorage,storageMountKey,type SharedStorage} from "../lib/storageMounts";
+import {capacityKnown,collapseSharedMounts,isBootMount,isBootPartition,isNetworkStorage,sharedStorage,storageMountKey,type SharedStorage} from "../lib/storageMounts";
 import type { BlockDevice, DiskMetric, NodeSummary } from "../types/monitoring";
 
 function partitions(devices: BlockDevice[]): BlockDevice[] {
@@ -46,16 +47,17 @@ function StorageTopology({ devices, disks, showBoot }: { devices: BlockDevice[];
 
 export function Storage({ nodes }: { nodes: NodeSummary[] }) {
   const [showBoot,setShowBoot]=useState(false);
+  const [showAllMountsByNode, setShowAllMountsByNode] = useState<Record<string, boolean>>({});
   return (
     <>
       <PageHeading
-        eyebrow="Storage management · read only"
+        eyebrow="Storage management"
         title="存储状态与磁盘管理"
-        description="物理盘、分区、文件系统和挂载关系的只读可视化 · 不执行分区、格式化或挂载操作"
+        description="查看物理盘、分区和挂载关系，分析空间占用或手动测量磁盘读写速度"
       />
       <section className="page-content">
         <div className="storage-visibility-toolbar"><button type="button" className="button button--secondary button--small" aria-pressed={showBoot} onClick={()=>setShowBoot(value=>!value)}>{showBoot?"隐藏启动分区":"显示启动分区"}</button><span className="hint">启动分区默认隐藏；图中保留实际位置，不作为空闲空间。根分区 / 始终显示。</span></div>
-        <p className="hint">分区图按可读取的实际起点和容量绘制；分区内斜线表示已挂载文件系统的已用空间，未挂载或无法匹配的分区不画斜线，但不代表空盘。空白只表示未被已识别分区覆盖的区域，可能包含保留空间，不能直接作为可分配空间使用。全部信息来自只读采集，页面不提供写盘操作。</p>
+        <p className="hint">分区图按可读取的实际起点和容量绘制；分区内斜线表示已挂载文件系统的已用空间，未挂载或无法匹配的分区不画斜线，但不代表空盘。空白只表示未被已识别分区覆盖的区域，可能包含保留空间，不能直接作为可分配空间使用。拓扑和容量信息来自只读采集。</p>
         <p className="hint">机械盘的 SMR / CMR 标签按已核对的厂商型号资料匹配，点击可查看依据；未收录型号显示“记录方式未确认”，固态硬盘不适用此分类。SMR 标签不表示磁盘故障。</p>
         {nodes.map((node) => {
           const devices = node.metrics?.block_devices ?? [];
@@ -66,6 +68,8 @@ export function Storage({ nodes }: { nodes: NodeSummary[] }) {
           const bootDevices=new Set(allPartitions.filter(isBootPartition).map(d=>d.path??`/dev/${d.name}`));
           const visibleDisks=disks.filter(d=>d.mount_point==="/"||showBoot||(!isBootMount(d.mount_point)&&!bootDevices.has(d.name)));
           const sharing=sharedStorage(disks);
+          const showSharedOnce = !showAllMountsByNode[node.id];
+          const mountedRows = showSharedOnce ? collapseSharedMounts(visibleDisks, sharing) : visibleDisks;
           return (
           <NodePanel node={node} key={node.id} header={
             <header className="panel-header">
@@ -97,6 +101,18 @@ export function Storage({ nodes }: { nodes: NodeSummary[] }) {
               <summary className="storage-mounted-toggle">
                 <h3 className="section-title">已挂载文件系统与 I/O</h3>
               </summary>
+              <div className="storage-mounted-actions">
+                <label className="storage-shared-switch">
+                  <span>共享空间只显示一次</span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label={`${node.hostname} 共享空间只显示一次`}
+                    checked={showSharedOnce}
+                    onChange={() => setShowAllMountsByNode(previous => ({ ...previous, [node.id]: !previous[node.id] }))}
+                  />
+                </label>
+              </div>
               <div className="table-scroll">
               <table className="storage-table">
                 <thead>
@@ -109,7 +125,7 @@ export function Storage({ nodes }: { nodes: NodeSummary[] }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleDisks.map((disk) => {
+                  {mountedRows.map((disk) => {
                     const known=capacityKnown(disk);
                     const shared=sharing.get(storageMountKey(disk));
                     const usedBytes = disk.total_bytes - disk.available_bytes;
@@ -160,7 +176,7 @@ export function Storage({ nodes }: { nodes: NodeSummary[] }) {
                   })}
                 </tbody>
               </table>
-              {!visibleDisks.length && (
+              {!mountedRows.length && (
                 <p className="table-empty">{disks.length?"当前挂载点均为已隐藏的启动分区。":"暂未收到存储指标。"}</p>
               )}
               </div>
@@ -169,6 +185,7 @@ export function Storage({ nodes }: { nodes: NodeSummary[] }) {
           </>}</NodePanel>
           );
         })}
+        <DiskBenchmark nodes={nodes}/>
         <DiskSpaceExplorer nodes={nodes} showBoot={showBoot}/>
       </section>
     </>

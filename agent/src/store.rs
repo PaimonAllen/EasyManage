@@ -1,8 +1,8 @@
 use crate::report::PreparedReport;
 use anyhow::{Context, Result};
-use easymanage_protocol::AgentReport;
 #[cfg(target_os = "linux")]
-use easymanage_protocol::{HardwareDetails, HostSecurity};
+use easymanage_protocol::HostSecurity;
+use easymanage_protocol::{AgentPrivilege, AgentReport, HardwareDetails};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
@@ -10,6 +10,31 @@ use uuid::Uuid;
 
 const OUTBOX_LIMIT: i64 = 1_000;
 mod maintenance;
+
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum HardwareCacheOwner {
+    // Keep the existing numeric owner of Linux cache entries.
+    Uid(u32),
+    Native {
+        platform: String,
+        principal: String,
+        administrator: bool,
+    },
+}
+
+impl From<&AgentPrivilege> for HardwareCacheOwner {
+    fn from(privilege: &AgentPrivilege) -> Self {
+        match &privilege.native {
+            Some(native) => Self::Native {
+                platform: native.platform.clone(),
+                principal: native.principal.clone(),
+                administrator: native.administrator,
+            },
+            None => Self::Uid(privilege.uid),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -103,24 +128,30 @@ impl Store {
             .await
     }
 
-    #[cfg(target_os = "linux")]
-    pub async fn hardware_details(&self, uid: u32) -> Result<Option<HardwareDetails>> {
+    pub async fn hardware_details(
+        &self,
+        privilege: &AgentPrivilege,
+    ) -> Result<Option<HardwareDetails>> {
         let Some(value) = self.metadata("hardware_details_v1").await? else {
             return Ok(None);
         };
-        // A privilege change invalidates Basic/Full observations immediately.
-        let Ok((cached_uid, details)) = serde_json::from_str::<(u32, HardwareDetails)>(&value)
+        // A different account or elevation level requires a new observation.
+        let Ok((owner, details)) =
+            serde_json::from_str::<(HardwareCacheOwner, HardwareDetails)>(&value)
         else {
             return Ok(None);
         };
-        Ok((cached_uid == uid && details.valid()).then_some(details))
+        Ok((owner == HardwareCacheOwner::from(privilege) && details.valid()).then_some(details))
     }
 
-    #[cfg(target_os = "linux")]
-    pub async fn save_hardware_details(&self, uid: u32, details: &HardwareDetails) -> Result<()> {
+    pub async fn save_hardware_details(
+        &self,
+        privilege: &AgentPrivilege,
+        details: &HardwareDetails,
+    ) -> Result<()> {
         self.set_metadata(
             "hardware_details_v1",
-            &serde_json::to_string(&(uid, details))?,
+            &serde_json::to_string(&(HardwareCacheOwner::from(privilege), details))?,
         )
         .await
     }
@@ -740,20 +771,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hardware_cache_is_scoped_to_privilege() {
+    async fn hardware_cache_survives_reopen_and_is_scoped_to_privilege() {
+        use easymanage_protocol::{AgentPrivilege, HardwareDetails, NativeIdentity};
+
         let temporary = TemporaryState::new();
         let store = Store::open(&temporary.database()).await.unwrap();
-        let details: easymanage_protocol::HardwareDetails = serde_json::from_value(json!({
+        let details: HardwareDetails = serde_json::from_value(json!({
             "collected_at": "2026-10-07T00:00:00Z", "processors": ["fixture"],
             "motherboard": [], "memory": [], "graphics": [], "displays": [],
-            "disks": [], "audio": [], "network": [], "notes": []
+            "disks": ["first disk"], "audio": [], "network": [], "notes": []
         }))
         .unwrap();
-        store.save_hardware_details(1001, &details).await.unwrap();
-        assert!(store.hardware_details(0).await.unwrap().is_none());
-        let cached = store.hardware_details(1001).await.unwrap().unwrap();
+        let linux = AgentPrivilege {
+            uid: 1001,
+            ..Default::default()
+        };
+        store
+            .set_metadata(
+                "hardware_details_v1",
+                &serde_json::to_string(&(linux.uid, &details)).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .hardware_details(&AgentPrivilege::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let cached = store.hardware_details(&linux).await.unwrap().unwrap();
         assert_eq!(cached.collected_at, details.collected_at);
-        assert_eq!(cached.processors, details.processors);
+        assert_eq!(cached.disks, details.disks);
+
+        let windows = AgentPrivilege {
+            uid: u32::MAX,
+            native: Some(NativeIdentity {
+                platform: "windows".into(),
+                principal: "S-1-5-21-1-2-3-1001".into(),
+                administrator: false,
+                capabilities: vec![],
+            }),
+            ..Default::default()
+        };
+        store
+            .save_hardware_details(&windows, &details)
+            .await
+            .unwrap();
+        store.pool.close().await;
+        let store = Store::open(&temporary.database()).await.unwrap();
+        let cached = store.hardware_details(&windows).await.unwrap().unwrap();
+        assert_eq!(cached.collected_at, details.collected_at);
+        assert_eq!(cached.disks, details.disks);
+
+        let mut different_privilege = windows.clone();
+        different_privilege.native.as_mut().unwrap().administrator = true;
+        assert!(
+            store
+                .hardware_details(&different_privilege)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        different_privilege.native.as_mut().unwrap().administrator = false;
+        different_privilege.native.as_mut().unwrap().principal = "S-1-5-21-1-2-3-1002".into();
+        assert!(
+            store
+                .hardware_details(&different_privilege)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut refreshed = details;
+        refreshed.collected_at += chrono::Duration::hours(24);
+        refreshed.disks = vec!["replacement disk".into()];
+        store
+            .save_hardware_details(&windows, &refreshed)
+            .await
+            .unwrap();
+        let cached = store.hardware_details(&windows).await.unwrap().unwrap();
+        assert_eq!(cached.collected_at, refreshed.collected_at);
+        assert_eq!(cached.disks, refreshed.disks);
     }
 
     #[tokio::test]

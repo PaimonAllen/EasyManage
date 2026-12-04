@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {isBootMount,isBootPartition,capacityKnown,sharedStorage,storageMountKey,scanDiskTargets,directoryScanMounts} from "../src/lib/storageMounts.ts";
+import {isBootMount,isBootPartition,capacityKnown,collapseSharedMounts,sharedStorage,storageMountKey,scanDiskTargets,directoryScanMounts} from "../src/lib/storageMounts.ts";
 import type {BlockDevice,DiskMetric} from "../src/types/monitoring.ts";
 const disk=(name:string,mount_point:string):DiskMetric=>({name,mount_point,file_system:"ext4",total_bytes:100,available_bytes:50});
 test("hide only confirmed boot partitions, never root or ordinary FAT data",()=>{
@@ -49,6 +49,26 @@ test("shared filesystem grouping uses identity, not matching capacity",()=>{
   assert.ok(!capacityKnown({...a,mount:{...meta,capacity_known:false}}));
   assert.ok(capacityKnown(a));
   assert.equal(sharedStorage([disk('overlay','/one'),disk('overlay','/two')]).size,0);
+});
+
+test("collapsed mount rows retain root, visible capacity and independent filesystems", () => {
+  const boot = disk("/dev/sda1", "/boot/efi");
+  const alias = disk("/dev/sda1", "/mnt/boot-copy");
+  const visibleMount = disk("/dev/sda1", "/srv/firmware");
+  const original = disk("/dev/sdb1", "/data");
+  const bind = disk("/dev/sdb1", "/home/user/bigdata");
+  const independent = disk("/dev/sdc1", "/other");
+  const mount = { device_id: "0:1", root: "/@", source: "/dev/sdd1", network: false, read_only: false, capacity_known: true };
+  const root = { ...disk("/dev/sdd1", "/"), mount };
+  const rootAlias = { ...root, mount_point: "/mnt/root", mount: { ...mount, root: "/" } };
+  const unknownCapacity = { ...original, mount_point: "/a", total_bytes: 0, available_bytes: 0 };
+  const overlayOne = disk("overlay", "/one");
+  const overlayTwo = disk("overlay", "/two");
+  const visible = [rootAlias, root, bind, independent, original, unknownCapacity, alias, visibleMount, overlayOne, overlayTwo];
+  const groups = sharedStorage([boot, ...visible]);
+  assert.equal(groups.get(storageMountKey(alias))?.primary, boot);
+  assert.deepEqual(collapseSharedMounts(visible, groups), [root, independent, original, visibleMount, overlayOne, overlayTwo]);
+  assert.equal(groups.get(storageMountKey(original))?.members.length, 3);
 });
 
 test("Windows local drive paths and filesystem names are valid scan targets",()=>{

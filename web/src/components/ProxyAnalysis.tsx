@@ -2,7 +2,7 @@ import {CheckboxLabel} from "./CheckboxLabel";
 import {lazy,Suspense,memo,useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {fetchProxyLab,fetchProxyDetails,fetchProxySources,importProxyProfile,renameProxyProfile,deleteProxyProfile,scoreProxyNodes,fetchReputationJob,saveManualReputation,
   LOCAL_NETWORK_PROFILE,type ProxyProbeSite,type ProxyLabStatus,type ProxyLabDetail,type ProxyLabNode,type ProxyProfile,type ReputationProvider,type ReputationJob,type LocalProxySource} from "../api/proxyLab";
-import {availabilityBuckets,availabilityView,pendingAvailabilitySlot,nodeEgress,nodeEgressEvidence,nodeRegion,reputationMean,currentScore} from "../lib/proxyAvailability";
+import {availabilityBuckets,availabilityView,pendingAvailabilitySlot,nodeEgress,nodeEgressEvidence,nodeRegion,reputationMean,currentScore,isIngressScore,isManualScore} from "../lib/proxyAvailability";
 import {formatDate} from "../lib/format";
 import "./proxyAnalysis.css";
 import ProxyMonitoring,{type MonitoringChange} from "./ProxyMonitoring";
@@ -144,6 +144,7 @@ export default function ProxyAnalysis(){
   }
   const controls=<ProxyMonitoring status={status}profile={profile}local={selected===LOCAL_NETWORK_PROFILE}onChanged={monitoringChanged}/>;
   const disabled=busy||Boolean(jobId)||Boolean(status?.score_busy)||status?.monitoring?.enabled===false;
+  const scoreAvailable=Boolean(status?.core_available||status?.providers.some(provider=>provider.api&&provider.scope==="ingress"));
   const row=(node:ViewedNode)=>{const mean=reputationMean(node);const location=nodeRegion(node);const series=availabilityView(node,chartMode);const stale=series.last_check&&Date.now()-Date.parse(series.last_check)>4*60_000;
     const checkingAt=pendingAvailabilitySlot(status?.round,series.last_check,Boolean(status?.checking&&status.monitoring?.enabled!==false&&node.profileEnabled&&!node.unsupported&&checkingProfiles.some(p=>p.id===node.profileId)&&!(chartMode==="node_link"&&series.latest?.state==="unsupported")));
     const region=FOCUS.find(r=>r.id===location.region)?.name??(location.region==="OTHER"?"其他地区":location.region);
@@ -153,7 +154,7 @@ export default function ProxyAnalysis(){
           <CheckboxLabel checked={chosen.includes(node.id)} disabled={disabled} onChange={()=>choose(node.id)}><strong>{node.name}</strong><span className="proxy-node-profile">所属配置：{node.profileName}{status?.monitoring?.enabled===false?" · 总开关暂停":node.profileEnabled?"":" · 已暂停"}</span></CheckboxLabel>
           <ProxyNodeAddresses node={node}/>
         </div>
-        <div className="proxy-lab-node__actions"><span className="muted">{node.protocol.toUpperCase()} · {!groupByRegion&&`${region} · `}{location.verified?"出口地区已核验":"地区按名称推断"}</span><button className="button button--small" disabled={disabled||!status?.core_available} onClick={()=>void score([node.id])}>检测 IP 评分</button><a className="button button--small button--secondary" href={`/proxy-history?profile=${encodeURIComponent(node.profileId)}&node=${encodeURIComponent(node.id)}&days=7`} target="_blank" rel="noopener noreferrer">测试历史 ↗</a><button className="button button--small button--secondary" onClick={()=>setManual(node)}>来源 / 录入</button></div>
+        <div className="proxy-lab-node__actions"><span className="muted">{node.protocol.toUpperCase()} · {!groupByRegion&&`${region} · `}{location.verified?"出口地区已核验":"地区按名称推断"}</span><button className="button button--small" disabled={disabled||!scoreAvailable} onClick={()=>void score([node.id])}>检测 IP 评分</button><a className="button button--small button--secondary" href={`/proxy-history?profile=${encodeURIComponent(node.profileId)}&node=${encodeURIComponent(node.id)}&days=7`} target="_blank" rel="noopener noreferrer">测试历史 ↗</a><button className="button button--small button--secondary" onClick={()=>setManual(node)}>来源 / 录入</button></div>
       </div>
       <div className="proxy-lab-node__metrics"><span>{chartMode==="https"?"HTTPS 网站":"平台 → 节点"} · {series.availability_percent===null?"可用率 —":`可用率 ${series.availability_percent.toFixed(1)}%`}<small> · 覆盖 {series.coverage_percent.toFixed(1)}% · {series.observed_samples}/{series.expected_samples} 次</small></span>
         <span className={stale?"muted":series.latest?.state==="down"?"negative":""}>{stale?"历史观测 · ":""}{series.latest?.latency_ms!=null?`${series.latest.latency_ms} ms`:series.latest?.state==="down"?"本次不可用":series.latest?.state==="unsupported"?"暂不支持":series.latest?.state==="unknown"?"检测未确认":"等待检测"}</span>
@@ -167,8 +168,8 @@ export default function ProxyAnalysis(){
       </>}
       {(chartMode==="node_link"?series.latest?.detail:node.unsupported||node.latest?.detail)&&<p className="hint">{chartMode==="node_link"?series.latest?.detail:node.unsupported||node.latest?.detail}</p>}
       <details className="proxy-score-details"><summary><span className="proxy-score-details__expand">展开评分</span><span className="proxy-score-details__collapse">收起评分</span><small> · {status?.providers.length??0} 家机构</small></summary>
-      <div className="proxy-source-scores">{status?.providers.map(provider=>{const value=node.scores.find(s=>s.provider===provider.id);const current=value&&currentScore(node,value);return <button key={provider.id} type="button" onClick={()=>setManual(node)} className={current?"proxy-source-score proxy-source-score--current":"proxy-source-score"}
-        title={value?`${value.detail||provider.name} · ${formatDate(value.observed_at??value.checked_at)}${value.revision!==node.revision?" · 旧配置结果":""}`:provider.api?"尚未手动检测":"可打开原站核验并人工录入"}>{provider.name}<strong>{value?.purity!=null?`${value.purity.toFixed(0)}${current?"":" *"}`:value?.state==="requires_browser"?"需网页核验":value?.state==="rate_limited"?"来源限流":value?"暂无有效分":"待评分"}</strong></button>;})}</div>
+      <div className="proxy-source-scores">{status?.providers.map(provider=>{const value=providerScore(node,provider);const current=value&&currentScore(node,value);return <button key={provider.id} type="button" onClick={()=>setManual(node)} className={current?"proxy-source-score proxy-source-score--current":"proxy-source-score"}
+        title={value?`${value.detail||provider.name} · ${formatDate(value.observed_at??value.checked_at)}${value.revision!==node.revision?" · 旧配置结果":""}`:provider.api?"尚未手动检测":"可打开原站核验并人工录入"}>{provider.name}{provider.scope==="ingress"?(value&&!isIngressScore(value)?" · 旧出口":" · 入口"):""}<strong>{value?.purity!=null?`${value.purity.toFixed(0)}${current?"":" *"}`:value?.state==="requires_browser"?"需网页核验":value?.state==="rate_limited"?"来源限流":value?"暂无有效分":"待评分"}</strong></button>;})}</div>
       </details>
     </div>;
   };
@@ -181,7 +182,7 @@ export default function ProxyAnalysis(){
         {controls}
         {profile&&<><button className="button button--small button--secondary" onClick={()=>setRenaming(profile)}>重命名</button><button type="button" className="button button--small button--danger" onClick={()=>setDeleting(profile)}>删除配置</button></>}
         <button className="button button--small button--secondary" onClick={refresh}>刷新状态</button>
-        {chosen.length>0&&<button className="button button--small" disabled={disabled||!status?.core_available} onClick={()=>void score(chosen)}>手动评分所选 {chosen.length} 个节点</button>}
+        {chosen.length>0&&<button className="button button--small" disabled={disabled||!scoreAvailable} onClick={()=>void score(chosen)}>手动评分所选 {chosen.length} 个节点</button>}
       </div>
       <p className="hint">后台检测：{monitoringSummary(status).label} · {enabledProfiles.length} / {status?.profiles.length??0} 份配置已启用检测
         {status?.checking?` · 同时检测 ${checkingProfiles.length} 份配置 · 已完成 ${status.round?.completed_nodes??0}/${status.round?.expected_nodes??0} 个节点`:status?.round?.started_at?` · 本批完成 ${status.round.completed_nodes}/${status.round.expected_nodes} 个节点${status.round.duration_ms!=null?` · ${(status.round.duration_ms/1000).toFixed(1)} 秒`:""}`:" · 等待下一个三分钟检查周期"}
@@ -285,18 +286,23 @@ export function ProxyNodeAddresses({node}:{node:ProxyLabNode}){
   </div>;
 }
 
+function providerScore(node:ProxyLabNode,provider:ReputationProvider){
+  return node.scores.find(score=>score.provider===provider.id&&(provider.scope!=="ingress"||isIngressScore(score)||isManualScore(score)));
+}
+
 export function ReputationResults({node,providers}:{node:ProxyLabNode;providers:ReputationProvider[]}){
-  return <div className="table-scroll"><table><thead><tr><th>机构</th><th>纯净度 / 原分</th><th>状态与时间</th><th>原站</th></tr></thead><tbody>{providers.map(p=>{const s=node.scores.find(s=>s.provider===p.id);return <tr key={p.id}><td>{p.name}<small>{p.api?"公开 API":"网页核验 / 人工录入"}</small></td><td>{s?.purity!=null?`${s.purity.toFixed(0)} / 100`:"—"}{s?.raw_score!=null&&<small>原分 {s.raw_score} · {s.direction==="risk"?"高分高风险":"高分更纯净"}</small>}</td><td>{s?<><span>{s.method==="manual"?"人工录入":s.state==="ok"?"已取得":s.state}</span><small>{formatDate(s.observed_at??s.checked_at)}</small><small>{s.detail}</small>{!currentScore(node,s)&&<small className="muted">未进入当前参考均值</small>}</>:"尚未手动检测"}</td><td><a className="button button--small button--secondary" href={p.url} target="_blank" rel="noopener noreferrer">打开原站 ↗</a></td></tr>;})}</tbody></table></div>;
+  return <div className="table-scroll"><table><thead><tr><th>机构</th><th>纯净度 / 原分</th><th>状态与时间</th><th>原站</th></tr></thead><tbody>{providers.map(p=>{const s=providerScore(node,p);const ingress=s?isIngressScore(s):p.scope==="ingress";return <tr key={p.id}><td>{p.name}<small>{ingress?"入口 IP":"出口 IP"} · {p.api?"API":"网页核验 / 人工录入"}</small>{s?.ip&&<small><code>{s.ip}</code></small>}</td><td>{s?.purity!=null?`${s.purity.toFixed(0)} / 100`:"—"}{s?.raw_score!=null&&<small>原分 {s.raw_score} · {s.direction==="risk"?"高分高风险":"高分更纯净"}</small>}</td><td>{s?<><span>{isManualScore(s)?"人工录入":s.state==="ok"?"已取得":s.state==="rate_limited"?"来源限流":s.state==="ip_mismatch"?"IP 不一致":s.state}</span><small>{formatDate(s.observed_at??s.checked_at)}</small><small>{s.detail}</small>{ingress?<small className="muted">{currentScore(node,s)?"入口评分":"入口评分 · 历史或待核验"}</small>:!currentScore(node,s)&&<small className="muted">未进入当前参考均值</small>}</>:"尚未手动检测"}</td><td><a className="button button--small button--secondary" href={p.url} target="_blank" rel="noopener noreferrer">打开原站 ↗</a></td></tr>;})}</tbody></table></div>;
 }
 function ReputationDetails({node,providers,onClose,onSaved}:{node:ProxyLabNode;providers:ReputationProvider[];onClose:()=>void;onSaved:()=>void}){
-  const dialog=useRef<HTMLDialogElement>(null);const [provider,setProvider]=useState(providers[0]?.id??"");const [ip,setIp]=useState(nodeEgress(node)??"");const [raw,setRaw]=useState("");const [direction,setDirection]=useState(providers[0]?.direction??"unknown");const [at,setAt]=useState(()=>{const date=new Date();date.setMinutes(date.getMinutes()-date.getTimezoneOffset());return date.toISOString().slice(0,16);});const [busy,setBusy]=useState(false);const [error,setError]=useState("");const [message,setMessage]=useState("");
+  const dialog=useRef<HTMLDialogElement>(null);const [provider,setProvider]=useState(providers[0]?.id??"");const [ip,setIp]=useState((providers[0]?.scope==="ingress"?node.ingress_ip:nodeEgress(node))??"");const [raw,setRaw]=useState("");const [direction,setDirection]=useState(providers[0]?.direction??"unknown");const [at,setAt]=useState(()=>{const date=new Date();date.setMinutes(date.getMinutes()-date.getTimezoneOffset());return date.toISOString().slice(0,16);});const [busy,setBusy]=useState(false);const [error,setError]=useState("");const [message,setMessage]=useState("");
+  const ingress=providers.find(p=>p.id===provider)?.scope==="ingress";
   useEffect(()=>{dialog.current?.showModal();},[]);
-  async function save(){if(busy)return;setBusy(true);setError("");try{if(!raw||direction==="unknown")throw new Error("请填写原分并确认评分方向");setMessage((await saveManualReputation(node,provider,{ip:ip.trim(),raw_score:Number(raw),direction,observed_at:new Date(at).toISOString()})).message);onSaved();}catch(e){setError(err(e));}finally{setBusy(false);}}
+  async function save(){if(busy)return;setBusy(true);setError("");try{if(!raw||direction==="unknown")throw new Error("请填写原分并确认评分方向");setMessage((await saveManualReputation(node,provider,{ip:ip.trim(),raw_score:Number(raw),direction,observed_at:new Date(at).toISOString(),...(ingress?{scope:"ingress"}:{})})).message);onSaved();}catch(e){setError(err(e));}finally{setBusy(false);}}
   return <dialog ref={dialog} className="credentials-dialog proxy-reputation-dialog" onCancel={e=>{if(busy)e.preventDefault();else onClose();}}><div className="dialog-title"><h2>多机构评分 · {node.name}</h2><button className="icon-button" disabled={busy} onClick={onClose} aria-label="关闭">×</button></div>
-    <p>参考出口 IP：<code>{nodeEgress(node)??"尚未取得"}</code></p><p className="hint">以平台检测出口为先，仅有人工结果时使用录入 IP。来源限流、验证或证据不足时保留原因，不补零分。原站链接在你的浏览器打开；请查询这里显示的出口 IP，避免误查浏览器自身出口。</p>
+    <p>入口 IP <code>{node.ingress_ip??"待确认"}</code> · 出口 IP <code>{nodeEgress(node)??"待检测"}</code></p><p className="hint">Net.Coffee 查询入口 IP。打开原站后，请按机构旁标注的 IP 类型查询。</p>
     <ReputationResults node={node} providers={providers}/><form onSubmit={e=>{e.preventDefault();void save();}} className="proxy-manual-score"><h3>录入原站评分</h3>
-      <label>机构<select value={provider} onChange={e=>{setProvider(e.target.value);setDirection(providers.find(p=>p.id===e.target.value)?.direction??"unknown");}}>{providers.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-      <label>查询的出口 IP<input value={ip} required onChange={e=>setIp(e.target.value)}/></label><label>原始分值<input type="number" min={0} max={100} step="any" required value={raw} onChange={e=>setRaw(e.target.value)}/></label>
+      <label>机构<select value={provider} onChange={e=>{const next=providers.find(p=>p.id===e.target.value);const nextIngress=next?.scope==="ingress";setProvider(e.target.value);setDirection(next?.direction??"unknown");if(nextIngress!==ingress)setIp((nextIngress?node.ingress_ip:nodeEgress(node))??"");}}>{providers.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+      <label>查询的{ingress?"入口":"出口"} IP<input value={ip} required onChange={e=>setIp(e.target.value)}/></label><label>原始分值<input type="number" min={0} max={100} step="any" required value={raw} onChange={e=>setRaw(e.target.value)}/></label>
       <label>原站分值方向<select value={direction} required onChange={e=>setDirection(e.target.value)}><option value="unknown">请确认方向</option><option value="risk">分数越高风险越高</option><option value="purity">分数越高越纯净</option></select></label><label>原站查询时间<input type="datetime-local" required value={at} onChange={e=>setAt(e.target.value)}/></label>
       <p className="hint">人工录入会单独标注，不会伪装为机构 API 返回。</p>{error&&<p className="form-error">{error}</p>}{message&&<p className="notice">{message}</p>}<div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>关闭</button><button className="button" disabled={busy}>{busy?"保存中…":"保存人工评分"}</button></div>
     </form></dialog>;

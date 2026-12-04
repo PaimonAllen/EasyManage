@@ -3,6 +3,7 @@
 mod agent_auth;
 mod agent_control;
 mod api;
+mod branding;
 mod collection_settings;
 mod config;
 mod database;
@@ -158,6 +159,7 @@ async fn run() -> Result<()> {
     )?)
     .merge(network::router(pool.clone()))
     .merge(documents::router(pool.clone()))
+    .merge(branding::router(pool.clone()))
     .merge(external_platforms::router(pool.clone()))
     .merge(super_transfer::router(pool.clone(), initialized.clone()))
     .merge(proxy_lab::router(pool.clone(), initialized.clone())?)

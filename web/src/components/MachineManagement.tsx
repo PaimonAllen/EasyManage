@@ -73,7 +73,7 @@ export function MachineManagement({ onRefresh, externalPlatforms=[], externalErr
           <td>{machine.deleted_at?"已软删除":machineMonitoringLabel(machine)}
             {!machine.deleted_at&&!agentServiceBlocked(machine)&&machine.monitoring_supported===false&&<small className="machine-monitoring-warning">暂停采集需先<a href="#/agent-management">更新 Agent ↗</a>；停止 Agent 无需升级</small>}
             {machine.agent_service_last_error&&<small className="form-error">{machine.agent_service_last_error}</small>}
-            {machine.connection_mode==="ssh"&&<small className="block">SSH · {sshLabel(machine.ssh_transport?.status)} · 监控/管理 {machine.ssh_transport?.connections??0}/3 · 扫描 {machine.ssh_transport?.scan_connections??0}/{machine.ssh_transport?.scan_limit??10} 条连接{machine.ssh_transport?.status==="reconnecting"?` · 重试 ${machine.ssh_transport.retry_attempt??0}/3（每 60 秒）`:""}</small>}
+            {machine.connection_mode==="ssh"&&<small className="block">SSH · {sshLabel(machine.ssh_transport?.status)} · 监控/管理 {machine.ssh_transport?.connections??0}/3 · 扫描 {machine.ssh_transport?.scan_connections??0}/{machine.ssh_transport?.scan_limit??10} 条连接</small>}
             {machine.ssh_transport?.last_error&&<small className="block">{machine.ssh_transport.last_error}</small>}
             {machine.credentials_saved&&<small className="block">SSH 凭据已加密保存</small>}</td>
           <td><div className="machine-actions"><button className="button button--small button--secondary" disabled={!machine.manageable||!!job} onClick={()=>setSelected({machine,action:"edit"})}>编辑</button>
@@ -280,9 +280,9 @@ export function AgentConnectionSettings({url,busy,onChange,mode="auto",onModeCha
   </>;
 }
 
-export function SshAuthenticationFields({method,onMethodChange,busy,required,passwordRef,keyRef,passphraseRef}:{
+export function SshAuthenticationFields({method,onMethodChange,busy,required,passwordRef,keyRef,passphraseRef,keyHint}:{
   method:MachineAuthMethod;onMethodChange:(method:MachineAuthMethod)=>void;busy:boolean;required:boolean;
-  passwordRef:RefObject<HTMLInputElement|null>;keyRef:RefObject<HTMLInputElement|null>;passphraseRef:RefObject<HTMLInputElement|null>;
+  passwordRef:RefObject<HTMLInputElement|null>;keyRef:RefObject<HTMLInputElement|null>;passphraseRef:RefObject<HTMLInputElement|null>;keyHint?:string;
 }){
   return <>
     <label>鉴权方式<select value={method} disabled={busy} onChange={event=>onMethodChange(event.target.value as MachineAuthMethod)}>
@@ -291,13 +291,13 @@ export function SshAuthenticationFields({method,onMethodChange,busy,required,pas
     {method==="password"?<label>SSH 密码<input ref={passwordRef} required={required} type="password" autoComplete="off" maxLength={1024} disabled={busy}/></label>:<>
       <label>SSH 私钥文件（OpenSSH / PEM，最大 12 KiB）<input ref={keyRef} required={required} type="file" disabled={busy}/></label>
       <label>私钥口令（如有）<input ref={passphraseRef} type="password" autoComplete="off" maxLength={1024} disabled={busy}/></label>
-      <p className="hint">选择私钥文件，不是 .pub 公钥；支持带口令私钥，私钥内容不会展示，平台仅保存加密副本。</p>
+      <p className="hint">{keyHint ?? "选择私钥文件，不是 .pub 公钥；支持带口令私钥，私钥内容不会展示，平台仅保存加密副本。"}</p>
     </>}
   </>;
 }
 
 function sshLabel(status?:string){
-  return ({connected:"已连接",reconnecting:"断线重连中",retry_exhausted:"3 次重连失败，已停止自动尝试",authentication_required:"凭据失效或主机密钥变化",disconnected:"已断开"} as Record<string,string>)[status??""]??"等待连接";
+  return ({connected:"已连接",reconnecting:"断线重连中",waiting_network:"等待 SSH 网络恢复（每分钟检查）",retry_exhausted:"自动重连已停止",authentication_required:"凭据失效或主机密钥变化",disconnected:"已断开"} as Record<string,string>)[status??""]??"等待连接";
 }
 
 export function MachineSshDialog({machine,onClose,onDone}:{machine:ManagedMachine;onClose:()=>void;onDone:(message:string)=>void}){
@@ -345,7 +345,7 @@ export function MachineSshDialog({machine,onClose,onDone}:{machine:ManagedMachin
     {savedUsable&&<CheckboxLabel className="machine-confirm" checked={useSaved} disabled={busy} onChange={event=>{clear();setUseSaved(event.target.checked);}}>使用平台已加密保存的 SSH 凭据（无需重复输入）</CheckboxLabel>}
     {!useSaved&&<SshAuthenticationFields method={method} onMethodChange={value=>{clear();setMethod(value);}} busy={busy} required passwordRef={password} keyRef={key} passphraseRef={phrase}/>}
     {!useSaved&&action==="connect"&&machine.platform!=="windows"&&machine.username!=="root"&&<label>已有 Full 服务的 sudo 密码（如需）<input ref={sudo} type="password" autoComplete="off" disabled={busy} maxLength={1024}/><small>Basic 留空；已有 Full 使用密码鉴权时留空复用 SSH 密码，密钥鉴权时可单独填写并加密保存。</small></label>}
-    <p className="notice">凭据以 AES-256-GCM 加密保存在平台私有保险库，不返回明文。断线每 60 秒重试，最多 3 次；失败后停止，可手动重连。监控通常占用 2 条、最多 3 条监控/管理 SSH 连接；按需扫描另用最多 10 条短连接。需允许回环端口转发。新浏览器需验证一次 SSH。</p>
+    <p className="notice">凭据以 AES-256-GCM 加密保存在平台私有保险库，不返回明文。断线后会尝试重连。SSH 端口或握手异常时每分钟再次检查。鉴权失败、指纹变化会停止自动重连，其他恢复错误累计 3 次后可手动重连。监控通常占用 2 条、最多 3 条监控/管理 SSH 连接；按需扫描另用最多 10 条短连接。需允许回环端口转发。新浏览器需验证一次 SSH。</p>
     <CheckboxLabel className="machine-confirm" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}>确认操作此机器；断开后经隧道上报会暂停，安装及身份仍保留。</CheckboxLabel>
     {error&&<p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button--secondary" disabled={busy} onClick={onClose}>取消</button><button className="button" disabled={busy||!confirmed}>{busy?"处理中…":"确认"}</button></div>
   </form></dialog>;

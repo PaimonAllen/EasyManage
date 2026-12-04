@@ -17,7 +17,7 @@ export default defineConfig({
     ],
     sidebar: [
       { text: "服务器手册", items: [{ text: "原操作手册", link: "/" }] },
-      { text: "EasyManage 平台", items: [{ text: "平台概览", link: "/easymanage" }, { text: "平台结构", link: "/platform" }, { text: "工具箱与超级传输", link: "/tools" }, { text: "架构与跨平台", link: "/architecture" }] },
+      { text: "EasyManage 平台", items: [{ text: "平台概览", link: "/easymanage" }, { text: "平台结构", link: "/platform" }, { text: "工具箱与数据传输", link: "/tools" }, { text: "架构与跨平台", link: "/architecture" }] },
       { text: "运维", items: [{ text: "裸机部署", link: "/deployment" }, { text: "监控与权限", link: "/monitoring" }] },
       { text: "清单", items: [{ text: "编程环境", link: "/programming" }] },
     ],

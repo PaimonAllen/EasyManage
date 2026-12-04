@@ -149,7 +149,7 @@ export function AgentManagement({ nodes, targets, onRefresh, onElevate }: {
           {platformUpdate?.published_at && <> · 发布于 {formatDate(platformUpdate.published_at)}</>}</p>
         {platformUpdate?.last_result?.message && <p className={`hint agent-management-hint ${platformUpdate.last_result.status === "failed" ? "form-error" : ""}`}>{platformUpdate.last_result.message}</p>}
         <p className="hint agent-management-hint">先以平台普通用户运行 <code>./scripts/run-server.sh --build</code> 构建并发布候选（不会重启），再在此验证管理员并确认更新。平台将短暂离线；失败回退文件，不回退数据库迁移。</p>
-        <p className="hint agent-management-hint">平台重启会短暂中断 SSH 长连接；已加密保存凭据且启用的连接将自动恢复。断线每分钟重试，最多 3 次；之后可到设备总览手动重连。Agent 安装、身份和 Full / Basic 权限保留。</p>
+        <p className="hint agent-management-hint">平台启动后会恢复已启用并保存凭据的 SSH 隧道。SSH 端口不可达时，平台每分钟检查一次。凭据被拒绝或主机指纹变化时停止，请到设备总览查看。</p>
       </article>
       <article className="data-panel">
         <header className="panel-header"><div><h2>应急重启</h2><p>支持数据库异常或节点离线；可复用已保存的管理员授权。</p></div>

@@ -433,6 +433,10 @@ impl Prepared {
         !self.proxies.is_empty()
     }
 
+    pub fn ingress_ip(&self, id: Uuid) -> Option<IpAddr> {
+        self.targets.get(&id).map(|(address, _)| address.ip())
+    }
+
     pub fn rejection(&self, id: Uuid) -> Option<(&str, &str)> {
         self.rejected
             .get(&id)

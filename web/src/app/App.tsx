@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { fetchPlatform, fetchTargets } from "../api/client";
 import type { OperationTarget, PlatformConfig } from "../api/client";
+import { BrandLink } from "../components/BrandLink";
 import { ElevationDialog } from "../components/ElevationDialog";
 import { AgentManagement } from "../pages/AgentManagement";
 import { AiTools } from "../pages/AiTools";
@@ -20,6 +21,7 @@ import { Users } from "../pages/Users";
 import type { NodeSummary } from "../types/monitoring";
 import { pageRefreshLabel, pageRefreshSeconds } from "../lib/pageRefresh";
 
+const DataBackup = lazy(() => import("../pages/DataBackup"));
 const Toolbox = lazy(() => import("../pages/Toolbox"));
 const SuperTransfer = lazy(() => import("../pages/SuperTransfer"));
 const Operations = lazy(() => import("../pages/Operations"));
@@ -42,6 +44,7 @@ const pages = [
   { id: "overview", label: "设备总览" },
   { id: "users", label: "用户状态" },
   { id: "storage", label: "存储" },
+  { id: "data-backup", label: "数据备份" },
   { id: "network", label: "网络状态" },
   { id: "operations", label: "在线运维" },
   { id: "security", label: "Security" },
@@ -69,7 +72,7 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(savedTheme);
   const documentPage = page === "gpu-comparison";
   const needsTargets = ["overview", "operations", "agent-management"].includes(page);
-  const needsFleet = !["toolbox", "super-transfer"].includes(page) && page !== "platform-health" && page !== "gitea" && !documentPage;
+  const needsFleet = !["toolbox", "super-transfer", "data-backup"].includes(page) && page !== "platform-health" && page !== "gitea" && !documentPage;
   const seconds = pageRefreshSeconds(page);
   const refreshLabel = pageRefreshLabel(page);
   const fleet = useFleet(seconds == null ? null : seconds * 1000, needsFleet, page === "software");
@@ -168,10 +171,7 @@ export function App() {
   return (
     <div className="dashboard">
       <header className="topbar">
-        <a className="brand" href="#/overview">
-          <span>E</span>
-          <strong>EasyManage</strong>
-        </a>
+        <BrandLink />
         <div className="topbar__right">
           <div className="advanced-tools" role="group" aria-label="高级分析功能（预留）">
             {["性能分析", "网络分析", "系统分析"].map((label) => (
@@ -253,6 +253,7 @@ export function App() {
         )}
         {page === "users" && <Users nodes={nodes} targets={targets} />}
         {page === "storage" && <Storage nodes={nodes} />}
+        {page === "data-backup" && <Suspense fallback={<div className="loading">正在载入数据备份…</div>}><DataBackup /></Suspense>}
         {page === "network" && <Network nodes={nodes} />}
         {page === "security" && <Security nodes={nodes} />}
         {page === "permissions" && <PermissionChecks nodes={nodes} />}

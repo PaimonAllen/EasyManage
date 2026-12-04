@@ -1,19 +1,12 @@
 //! Daily, bounded reads of kernel-exposed inventory; no probing utilities or /dev/mem.
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use easymanage_protocol::{BlockDevice, GpuMetric, HardwareDetails, NodeInventory};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Duration,
 };
-
-pub const INTERVAL: Duration = Duration::from_secs(86_400);
-
-pub fn cache_age(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<Duration> {
-    (now - at).to_std().ok().filter(|age| *age < INTERVAL)
-}
 
 fn bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut result = Vec::new();
@@ -297,7 +290,7 @@ pub fn collect(
     inventory: Option<NodeInventory>,
     memory_total: u64,
     gpus: &[GpuMetric],
-    disks: &[BlockDevice],
+    disks: Option<&[BlockDevice]>,
 ) -> HardwareDetails {
     let mut result = HardwareDetails {
         collected_at: Utc::now(),
@@ -385,17 +378,21 @@ pub fn collect(
             "显示器：未发现内核上报的已连接显示器，可能为无屏服务器或驱动未提供 EDID。".into(),
         );
     }
-    for disk in disks.iter().filter(|disk| disk.kind == "disk").take(128) {
-        result.disks.push(format!(
-            "{} · {} · {}{}",
-            disk.model.as_deref().unwrap_or("型号未知"),
-            capacity(disk.size_bytes),
-            disk.path.as_deref().unwrap_or(&disk.name),
-            disk.transport
-                .as_ref()
-                .map(|transport| format!(" · {transport}"))
-                .unwrap_or_default()
-        ));
+    if let Some(disks) = disks {
+        for disk in disks.iter().filter(|disk| disk.kind == "disk").take(128) {
+            result.disks.push(format!(
+                "{} · {} · {}{}",
+                disk.model.as_deref().unwrap_or("型号未知"),
+                capacity(disk.size_bytes),
+                disk.path.as_deref().unwrap_or(&disk.name),
+                disk.transport
+                    .as_ref()
+                    .map(|transport| format!(" · {transport}"))
+                    .unwrap_or_default()
+            ));
+        }
+    } else {
+        result.notes.push("磁盘：本次物理磁盘清单不可读取。".into());
     }
     if let Ok(cards) = bytes(Path::new("/proc/asound/cards"), 64 * 1024) {
         result.audio = String::from_utf8_lossy(&cards)
@@ -535,11 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_cache_expires_and_rejects_future_timestamps() {
-        let now = Utc::now();
-        assert!(cache_age(now - chrono::Duration::hours(23), now).is_some());
-        assert!(cache_age(now - chrono::Duration::hours(24), now).is_none());
-        assert!(cache_age(now + chrono::Duration::seconds(1), now).is_none());
+    fn pci_names_skip_subsystems() {
         let names = pci_names(
             "10de  NVIDIA\n\t1234  Fixture GPU\n\t\t0001 0002  Subsystem\nC 03  Display\n\t00  VGA\n",
         );

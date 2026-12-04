@@ -403,7 +403,7 @@ impl Lab {
         revision: i64,
         s: &score::Score,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT INTO proxy_lab_scores(node_id,provider,revision,ip,region,raw_score,purity,direction,state,detail,method,checked_at,observed_at) SELECT $1,$2,$3,$4::TEXT::INET,$5,$6,$7,$8,$9,$10,$11,$12,$13 WHERE EXISTS(SELECT 1 FROM proxy_lab_nodes WHERE id=$1 AND active AND revision=$3) ON CONFLICT(node_id,provider) DO UPDATE SET revision=EXCLUDED.revision,ip=EXCLUDED.ip,region=EXCLUDED.region,raw_score=EXCLUDED.raw_score,purity=EXCLUDED.purity,direction=EXCLUDED.direction,state=EXCLUDED.state,detail=EXCLUDED.detail,method=EXCLUDED.method,checked_at=EXCLUDED.checked_at,observed_at=EXCLUDED.observed_at")
+        sqlx::query("INSERT INTO proxy_lab_scores(node_id,provider,revision,ip,region,raw_score,purity,direction,state,detail,method,checked_at,observed_at) SELECT $1,$2,$3,$4::TEXT::INET,$5,$6,$7,$8,$9,$10,$11,$12,$13 WHERE EXISTS(SELECT 1 FROM proxy_lab_nodes WHERE id=$1 AND active AND revision=$3) ON CONFLICT(node_id,provider) DO UPDATE SET revision=EXCLUDED.revision,ip=EXCLUDED.ip,region=EXCLUDED.region,raw_score=EXCLUDED.raw_score,purity=EXCLUDED.purity,direction=EXCLUDED.direction,state=EXCLUDED.state,detail=EXCLUDED.detail,method=EXCLUDED.method,checked_at=EXCLUDED.checked_at,observed_at=EXCLUDED.observed_at WHERE NOT (EXCLUDED.method='ingress_api' AND EXCLUDED.raw_score IS NULL AND proxy_lab_scores.method IN ('ingress_api','ingress_manual') AND proxy_lab_scores.state IN ('ok','manual') AND proxy_lab_scores.raw_score IS NOT NULL AND proxy_lab_scores.revision=EXCLUDED.revision AND (EXCLUDED.ip IS NULL OR proxy_lab_scores.ip=EXCLUDED.ip))")
             .bind(id).bind(&s.provider).bind(revision).bind(&s.ip).bind(&s.region).bind(s.raw_score).bind(s.purity).bind(&s.direction).bind(&s.state).bind(&s.detail).bind(&s.method).bind(s.checked_at).bind(s.observed_at).execute(&self.shared.pool).await?;
         Ok(())
     }
@@ -720,6 +720,8 @@ struct Manual {
     direction: String,
     observed_at: DateTime<Utc>,
     expected_revision: i64,
+    #[serde(default)]
+    scope: Option<String>,
 }
 async fn manual_score(
     State(state): State<Lab>,
@@ -729,12 +731,17 @@ async fn manual_score(
     Json(input): Json<Manual>,
 ) -> ApiResult<Value> {
     origin(&headers, &uri)?;
+    let method = match (input.scope.as_deref(), provider.as_str()) {
+        (None, _) => "manual",
+        (Some("ingress"), score::NETCOFFEE_ID) => "ingress_manual",
+        _ => return Err(error(StatusCode::BAD_REQUEST, "该机构不支持所选 IP 类型")),
+    };
     let ip = input
         .ip
         .parse()
         .ok()
         .filter(|ip| engine::public_ip(*ip))
-        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "请填写该节点实际查询的公网出口 IP"))?;
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "请填写该节点实际查询的公网 IP"))?;
     if !score::PROVIDERS.iter().any(|p| p.id == provider)
         || !input.raw_score.is_finite()
         || !(0.0..=100.0).contains(&input.raw_score)
@@ -754,7 +761,7 @@ async fn manual_score(
             .map_err(db)?
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "节点不存在"))?;
     if revision != input.expected_revision {
-        return Err(error(StatusCode::CONFLICT, "节点已变化，请重新查询出口 IP"));
+        return Err(error(StatusCode::CONFLICT, "节点已变化，请重新查询对应 IP"));
     }
     let mut value =
         score::Score::unavailable(&provider, "manual", "人工录入的原站结果，未经平台 API 验证");
@@ -766,7 +773,7 @@ async fn manual_score(
         input.raw_score
     });
     value.direction = input.direction;
-    value.method = "manual".into();
+    value.method = method.into();
     value.observed_at = Some(input.observed_at);
     state.save_score(id, revision, &value).await.map_err(db)?;
     Ok(Json(

@@ -6,7 +6,7 @@
 use super::*;
 use base64::Engine as _;
 use std::ops::Deref;
-use std::sync::OnceLock;
+use std::sync::{Condvar, OnceLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 fn fingerprint(session: &Session) -> Result<String, OperationsError> {
@@ -19,8 +19,14 @@ fn fingerprint(session: &Session) -> Result<String, OperationsError> {
 
 pub(super) const MAX_CONNECTIONS: usize = 3;
 const MAX_SCAN_CONNECTIONS: usize = 10;
-pub(super) const RETRY_LIMIT: u32 = 3;
-pub(super) const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const RETRY_LIMIT: u32 = 3;
+const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const TCP_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+const TCP_CONNECT_FAILED: &str = "SSH 端口暂不可达";
+const SSH_HANDSHAKE_FAILED: &str = "SSH 握手失败";
 const MAX_PIPES: usize = 8;
 const PROBE_TTL: Duration = Duration::from_secs(60);
 
@@ -153,11 +159,44 @@ impl Drop for SessionLease {
 }
 
 #[derive(Default)]
+struct MonitorStop {
+    cancelled: AtomicBool,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl MonitorStop {
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cancelled.store(true, Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    fn wait(&self, delay: Duration) -> bool {
+        let guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .wake
+            .wait_timeout_while(guard, delay, |_| !self.cancelled());
+        !self.cancelled()
+    }
+}
+
+#[derive(Default)]
 struct State {
     probe: Option<(Arc<Connection>, Instant)>,
     control: Option<Cached>,
     admin: Option<Cached>,
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<Arc<MonitorStop>>,
     worker_done: Option<Arc<AtomicBool>>,
     tunnel_socket: Option<TcpStream>,
     node_id: Option<Uuid>,
@@ -195,7 +234,12 @@ fn host(address: SocketAddr) -> Result<Arc<Host>, OperationsError> {
     let mut hosts = hosts().lock().map_err(|_| OperationsError::busy())?;
     if !hosts.contains_key(&address) && hosts.len() >= 256 {
         // Reclaim only idle endpoints; never evict a transport with live connections.
-        hosts.retain(|_, host| host.slots.available_permits() != MAX_CONNECTIONS || host.scan_slots.available_permits() != MAX_SCAN_CONNECTIONS);
+        hosts.retain(|_, host| {
+            host.slots.available_permits() != MAX_CONNECTIONS
+                || host.scan_slots.available_permits() != MAX_SCAN_CONNECTIONS
+                || host.state.try_lock().map_or(true, |state| state.stop.is_some()
+                    || state.worker_done.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)))
+        });
         if hosts.len() >= 256 {
             return Err(OperationsError::busy());
         }
@@ -238,7 +282,7 @@ fn dial_in(slots: &Arc<Semaphore>, address: SocketAddr) -> Result<Arc<Connection
         easymanage_runtime::network::counter(easymanage_protocol::NetworkGroup::SshConnect);
     let mut attempt = counters.begin();
     let socket = TcpStream::connect_timeout(&address, Duration::from_secs(8))
-        .map_err(|_| OperationsError::ssh("SSH 连接失败"))?;
+        .map_err(|_| OperationsError::ssh(TCP_CONNECT_FAILED))?;
     let connection = counters.connection();
     socket
         .set_nodelay(true)
@@ -252,7 +296,7 @@ fn dial_in(slots: &Arc<Semaphore>, address: SocketAddr) -> Result<Arc<Connection
     session.set_timeout(10_000);
     session
         .handshake()
-        .map_err(|_| OperationsError::ssh("SSH 握手失败"))?;
+        .map_err(|_| OperationsError::ssh(SSH_HANDSHAKE_FAILED))?;
     attempt.finish(true);
     Ok(Arc::new(Connection {
         session,
@@ -354,13 +398,21 @@ pub(super) fn operation(
     authenticated(target, &auth, cancellation)
 }
 
-// A scan never occupies or changes the blocking mode of the cached control
-// session. Serialize handshakes only, then let all ten scanners run independently.
+// Dedicated I/O sessions never change the blocking mode of a cached control
+// connection. The host lock serializes handshakes, not data transfer.
 pub(super) fn scan(target: &Target, auth: &Auth, cancellation: &Cancellation) -> Result<SessionLease, OperationsError> {
+    independent_io(target, auth, cancellation, true)
+}
+
+pub(super) fn backup(target: &Target, auth: &Auth, cancellation: &Cancellation) -> Result<SessionLease, OperationsError> {
+    independent_io(target, auth, cancellation, false)
+}
+
+fn independent_io(target: &Target, auth: &Auth, cancellation: &Cancellation, check_control: bool) -> Result<SessionLease, OperationsError> {
     let address = SocketAddr::new(target.host, target.port);
     let host = host(address)?;
     let _dial = host.dial.lock().map_err(|_| OperationsError::busy())?;
-    if target.connection_mode == Mode::Ssh {
+    if check_control && target.connection_mode == Mode::Ssh {
         let state = host.state.lock().map_err(|_| OperationsError::busy())?;
         if state.stop.is_none() || state.control.is_none() {
             return Err(OperationsError::ssh("SSH 控制连接尚未恢复；请等待或重新鉴权"));
@@ -390,7 +442,7 @@ pub(super) fn authenticated(
                 return cached.lease();
             }
         }
-        if state.stop.is_none() {
+        if state.stop.is_none() || state.control.is_none() {
             return Err(OperationsError::ssh(
                 "SSH 长连接未建立；平台重启后需重新提交鉴权",
             ));
@@ -469,17 +521,14 @@ pub(super) fn status(target: &Target) -> serde_json::Value {
         "last_error":state.last_error})
 }
 
-pub(super) fn restore_status(
-    target: &Target,
-    status: &'static str,
-    attempt: u32,
-    error: &'static str,
-) {
+#[cfg(target_os = "linux")]
+pub(super) fn restore_status(target: &Target, status: &'static str, error: &'static str) {
     if let Ok(host) = host(SocketAddr::new(target.host, target.port))
         && let Ok(mut state) = host.state.lock()
+        && state.stop.is_none()
     {
         state.status = status;
-        state.retry_attempt = attempt;
+        state.retry_attempt = 0;
         state.last_error = Some(error);
     }
 }
@@ -488,7 +537,7 @@ pub(super) fn stop(target: &Target) -> Result<(), OperationsError> {
     let host = host(SocketAddr::new(target.host, target.port))?;
     let mut state = host.state.lock().map_err(|_| OperationsError::busy())?;
     if let Some(stop) = state.stop.take() {
-        stop.store(true, Ordering::Relaxed);
+        stop.cancel();
     }
     if let Some(socket) = state.tunnel_socket.take() {
         let _ = socket.shutdown(Shutdown::Both);
@@ -501,7 +550,7 @@ pub(super) fn stop(target: &Target) -> Result<(), OperationsError> {
     state.status = "disconnected";
     state.last_error = None;
     state.retry_attempt = 0;
-    let done = state.worker_done.take();
+    let done = state.worker_done.clone();
     drop(state);
     // The libssh2 listener owns the remote port until its worker drops it.
     // Wait for acknowledgement before a manual reconnect can dial/rebind.
@@ -511,10 +560,6 @@ pub(super) fn stop(target: &Target) -> Result<(), OperationsError> {
             std::thread::sleep(Duration::from_millis(20));
         }
         if !done.load(Ordering::Acquire) {
-            host.state
-                .lock()
-                .map_err(|_| OperationsError::busy())?
-                .worker_done = Some(done);
             return Err(OperationsError::ssh(
                 "旧 SSH 会话尚未完全退出；未新建连接，请稍后重试",
             ));
@@ -600,54 +645,259 @@ pub(super) fn start(
         return Err(OperationsError::ssh("SSH 未返回有效的回环监听端口"));
     }
     verify_listener(session, target, port)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicBool::new(false));
-    {
-        let mut state = host.state.lock().map_err(|_| OperationsError::busy())?;
-        let cached = Cached::new(session.connection.clone(), auth.identity());
-        session._serial = Some(
-            cached
-                .serial
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| OperationsError::busy())?,
-        );
-        state.control = Some(cached);
-        state.stop = Some(stop.clone());
-        state.worker_done = Some(done.clone());
-        state.tunnel_socket = Some(
-            tunnel
-                .socket
-                .try_clone()
-                .map_err(|_| OperationsError::busy())?,
-        );
-        state.node_id = Some(target.node_id);
-        state.status = "connected";
-        state.retry_attempt = 0;
-        state.last_error = None;
-        state.port = Some(port);
-    }
+    configure_monitoring(&tunnel)?;
+    configure_monitoring(&session.connection)?;
+    let control = Cached::new(session.connection.clone(), auth.identity());
+    session._serial = Some(
+        control
+            .serial
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| OperationsError::busy())?,
+    );
     let mut target = target.clone();
     target.ssh_remote_port = Some(port);
-    let host_clone = host.clone();
-    std::thread::spawn(move || {
-        struct Done(Arc<AtomicBool>);
-        impl Drop for Done {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let _done = Done(done);
-        maintain(host_clone, target, auth, stop, local, tunnel, listener);
-    });
+    launch_worker(
+        host.clone(),
+        target,
+        auth,
+        local,
+        Some((control, (tunnel, listener))),
+    )?;
     Ok(port)
 }
 
-fn retry_delay(attempt: u32) -> Option<Duration> {
-    (attempt < RETRY_LIMIT).then_some(RETRY_INTERVAL)
+type Tunnel = (Arc<Connection>, ssh2::Listener);
+
+#[cfg(target_os = "linux")]
+fn configure_monitoring_socket(socket: &TcpStream) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    socket.set_tcp_user_timeout(Some(TCP_ACK_TIMEOUT))?;
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE_INTERVAL)
+            .with_interval(Duration::from_secs(5))
+            .with_retries(3),
+    )
 }
 
-fn finish(host: &Host, stop: &Arc<AtomicBool>, status: &'static str) {
+fn configure_monitoring(connection: &Connection) -> Result<(), OperationsError> {
+    #[cfg(target_os = "linux")]
+    configure_monitoring_socket(&connection.socket)
+        .map_err(|_| OperationsError::ssh("SSH 监控连接超时设置失败"))?;
+    connection
+        .session
+        .set_keepalive(true, KEEPALIVE_INTERVAL.as_secs() as u32);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn restore(
+    target: Target,
+    auth: Auth,
+    local: SocketAddr,
+) -> Result<(), OperationsError> {
+    let host = host(SocketAddr::new(target.host, target.port))?;
+    launch_worker(host, target, auth, local, None)
+}
+
+fn launch_worker(
+    host: Arc<Host>,
+    target: Target,
+    auth: Auth,
+    local: SocketAddr,
+    initial: Option<(Cached, Tunnel)>,
+) -> Result<(), OperationsError> {
+    let stop = Arc::new(MonitorStop::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let running = {
+        let mut state = host.state.lock().map_err(|_| OperationsError::busy())?;
+        if state.stop.is_some()
+            || state
+                .worker_done
+                .as_ref()
+                .is_some_and(|done| !done.load(Ordering::Acquire))
+        {
+            return Err(OperationsError::busy());
+        }
+        let running = if let Some((control, (connection, listener))) = initial {
+            state.tunnel_socket = Some(
+                connection
+                    .socket
+                    .try_clone()
+                    .map_err(|_| OperationsError::busy())?,
+            );
+            state.control = Some(control);
+            state.status = "connected";
+            Some((connection, listener))
+        } else {
+            state.status = "reconnecting";
+            None
+        };
+        state.stop = Some(stop.clone());
+        state.worker_done = Some(done.clone());
+        state.node_id = Some(target.node_id);
+        state.port = target.ssh_remote_port;
+        state.last_error = None;
+        state.retry_attempt = 0;
+        running
+    };
+    let host_clone = host.clone();
+    let worker_stop = stop.clone();
+    let worker_done = done.clone();
+    let worker = std::thread::Builder::new()
+        .name("ssh-monitor".into())
+        .spawn(move || {
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done = Done(worker_done);
+            maintain(host_clone, target, auth, worker_stop, local, running);
+        });
+    if worker.is_err() {
+        done.store(true, Ordering::Release);
+        finish(&host, &stop, "disconnected");
+        return Err(OperationsError::busy());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct RetryBudget {
+    failures: u32,
+}
+
+impl RetryBudget {
+    fn failed(&mut self, error: &OperationsError) -> (&'static str, bool) {
+        if matches!(error.0, StatusCode::UNAUTHORIZED | StatusCode::CONFLICT) {
+            return ("authentication_required", false);
+        }
+        // These failures occurred before sending credentials. Recheck the
+        // network at a low rate, reserving the budget for SSH recovery failures.
+        if matches!(error.1, TCP_CONNECT_FAILED | SSH_HANDSHAKE_FAILED) {
+            return ("waiting_network", true);
+        }
+        self.failures += 1;
+        if self.failures >= RETRY_LIMIT {
+            ("retry_exhausted", false)
+        } else {
+            ("reconnecting", true)
+        }
+    }
+}
+
+fn reconnect(
+    host: &Host,
+    target: &Target,
+    auth: &Auth,
+    stop: &MonitorStop,
+) -> Result<Tunnel, OperationsError> {
+    let _dial = host.dial.lock().map_err(|_| OperationsError::busy())?;
+    if stop.cancelled() {
+        return Err(OperationsError::busy());
+    }
+    let address = SocketAddr::new(target.host, target.port);
+    let new = dial(host, address)?;
+    if stop.cancelled() {
+        return Err(OperationsError::busy());
+    }
+    verify(&new, target)?;
+    auth.authenticate(&new.session)?;
+    configure_monitoring(&new)?;
+    let (listener, port) = new
+        .session
+        .channel_forward_listen(
+            target.ssh_remote_port.unwrap_or(0),
+            Some("127.0.0.1"),
+            Some(MAX_PIPES as u32),
+        )
+        .map_err(|_| OperationsError::ssh("SSH 回环转发重建失败"))?;
+    if Some(port) != target.ssh_remote_port {
+        return Err(OperationsError::ssh("SSH 重连监听端口改变，未继续转发"));
+    }
+    let needs_control = host
+        .state
+        .lock()
+        .map_err(|_| OperationsError::busy())?
+        .control
+        .is_none();
+    let mut control = if needs_control {
+        let connection =
+            dial(host, address).map_err(|_| OperationsError::ssh("SSH 控制连接重新建立失败"))?;
+        if stop.cancelled() {
+            return Err(OperationsError::busy());
+        }
+        verify(&connection, target)?;
+        auth.authenticate(&connection.session)?;
+        configure_monitoring(&connection)?;
+        Some(Cached::new(connection, auth.identity()))
+    } else {
+        None
+    };
+    let control_lease = if let Some(control) = control.as_ref() {
+        control.lease()?
+    } else {
+        host.state
+            .lock()
+            .map_err(|_| OperationsError::busy())?
+            .control
+            .as_ref()
+            .ok_or(OperationsError::busy())?
+            .lease()?
+    };
+    if let Err(error) = verify_listener(&control_lease, target, port) {
+        // An outage may kill BOTH sessions. The forward can recover
+        // before the old control socket notices EOF; do not retain
+        // that dead cached control forever across retries.
+        drop(control_lease);
+        if control.is_some() {
+            return Err(error);
+        }
+        host.state
+            .lock()
+            .map_err(|_| OperationsError::busy())?
+            .control = None;
+        // Rebuild the stale control within THIS retry, not after
+        // another minute. Release its lease/cache before dialing.
+        let connection =
+            dial(host, address).map_err(|_| OperationsError::ssh("SSH 控制连接重新建立失败"))?;
+        if stop.cancelled() {
+            return Err(OperationsError::busy());
+        }
+        verify(&connection, target)?;
+        auth.authenticate(&connection.session)?;
+        configure_monitoring(&connection)?;
+        let replacement = Cached::new(connection, auth.identity());
+        let check = replacement.lease()?;
+        verify_listener(&check, target, port)?;
+        drop(check);
+        control = Some(replacement);
+    } else {
+        drop(control_lease);
+    }
+    let mut state = host.state.lock().map_err(|_| OperationsError::busy())?;
+    if stop.cancelled() {
+        return Err(OperationsError::busy());
+    }
+    state.tunnel_socket = Some(
+        new.socket
+            .try_clone()
+            .map_err(|_| OperationsError::busy())?,
+    );
+    if let Some(control) = control {
+        state.control = Some(control);
+    }
+    state.reconnects += 1;
+    state.status = "connected";
+    state.retry_attempt = 0;
+    state.last_error = None;
+    Ok((new, listener))
+}
+
+fn finish(host: &Host, stop: &Arc<MonitorStop>, status: &'static str) {
     if let Ok(mut state) = host.state.lock()
         && state
             .stop
@@ -669,151 +919,73 @@ fn maintain(
     host: Arc<Host>,
     target: Target,
     auth: Auth,
-    stop: Arc<AtomicBool>,
+    stop: Arc<MonitorStop>,
     local: SocketAddr,
-    mut tunnel: Arc<Connection>,
-    mut listener: ssh2::Listener,
+    mut connection: Option<Tunnel>,
 ) {
-    loop {
-        let mut attempt = 0;
-        let result = pump(&host, &tunnel.session, &mut listener, &stop, local);
-        // Drop listener and connection before waiting/dialing. No overlapping
-        // replacement tunnel can exceed the per-endpoint semaphore budget.
-        drop(listener);
-        drop(tunnel);
-        if stop.load(Ordering::Relaxed) {
-            break;
+    while !stop.cancelled() {
+        if let Some((tunnel, mut listener)) = connection.take() {
+            let result = pump(&host, &tunnel, &mut listener, &stop, local);
+            // Release the old transport and its slot before dialing.
+            let _ = tunnel.socket.shutdown(Shutdown::Both);
+            drop(listener);
+            drop(tunnel);
+            if stop.cancelled() {
+                break;
+            }
+            let cause = result.err().unwrap_or("SSH 隧道已断开");
+            tracing::warn!(node_id=%target.node_id, cause, "SSH monitoring tunnel interrupted");
+            if let Ok(mut state) = host.state.lock()
+                && state
+                    .stop
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &stop))
+            {
+                state.tunnel_socket = None;
+                state.retry_attempt = 0;
+                state.last_error = Some(cause);
+                state.status = "reconnecting";
+            }
+            if !stop.wait(FIRST_RETRY_DELAY) {
+                break;
+            }
         }
-        if let Ok(mut state) = host.state.lock() {
-            state.tunnel_socket = None;
-            state.retry_attempt = 0;
-            state.status = if result.is_err() {
-                "reconnecting"
-            } else {
-                "disconnected"
-            };
-        }
+
+        let started = Instant::now();
+        let mut budget = RetryBudget::default();
         loop {
-            let Some(delay) = retry_delay(attempt) else {
-                finish(&host, &stop, "retry_exhausted");
-                return;
-            };
-            let until = Instant::now() + delay;
-            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if stop.load(Ordering::Relaxed) {
+            if stop.cancelled() {
                 return;
             }
-            attempt += 1;
-            if let Ok(mut state) = host.state.lock() {
-                state.retry_attempt = attempt;
-            }
-            let result = (|| {
-                let _dial = host.dial.lock().map_err(|_| OperationsError::busy())?;
-                if stop.load(Ordering::Relaxed) {
-                    return Err(OperationsError::busy());
-                }
-                let new = dial(&host, SocketAddr::new(target.host, target.port))?;
-                verify(&new, &target)?;
-                auth.authenticate(&new.session)?;
-                let (listener, port) = new
-                    .session
-                    .channel_forward_listen(
-                        target.ssh_remote_port.unwrap_or(0),
-                        Some("127.0.0.1"),
-                        Some(MAX_PIPES as u32),
-                    )
-                    .map_err(|_| OperationsError::ssh("SSH 回环转发重建失败"))?;
-                if Some(port) != target.ssh_remote_port {
-                    return Err(OperationsError::ssh("SSH 重连监听端口改变，未继续转发"));
-                }
-                let needs_control = host
-                    .state
-                    .lock()
-                    .map_err(|_| OperationsError::busy())?
-                    .control
-                    .is_none();
-                let mut control = if needs_control {
-                    let connection = dial(&host, SocketAddr::new(target.host, target.port))?;
-                    verify(&connection, &target)?;
-                    auth.authenticate(&connection.session)?;
-                    Some(Cached::new(connection, auth.identity()))
-                } else {
-                    None
-                };
-                let control_lease = if let Some(control) = control.as_ref() {
-                    control.lease()?
-                } else {
-                    host.state
-                        .lock()
-                        .map_err(|_| OperationsError::busy())?
-                        .control
-                        .as_ref()
-                        .ok_or(OperationsError::busy())?
-                        .lease()?
-                };
-                if let Err(error) = verify_listener(&control_lease, &target, port) {
-                    // An outage may kill BOTH sessions. The forward can recover
-                    // before the old control socket notices EOF; do not retain
-                    // that dead cached control forever across retries.
-                    drop(control_lease);
-                    if control.is_some() {
-                        return Err(error);
-                    }
-                    host.state
-                        .lock()
-                        .map_err(|_| OperationsError::busy())?
-                        .control = None;
-                    // Rebuild the stale control within THIS retry, not after
-                    // another minute. Release its lease/cache before dialing.
-                    let connection = dial(&host, SocketAddr::new(target.host, target.port))?;
-                    verify(&connection, &target)?;
-                    auth.authenticate(&connection.session)?;
-                    let replacement = Cached::new(connection, auth.identity());
-                    let check = replacement.lease()?;
-                    verify_listener(&check, &target, port)?;
-                    drop(check);
-                    control = Some(replacement);
-                } else {
-                    drop(control_lease);
-                }
-                let mut state = host.state.lock().map_err(|_| OperationsError::busy())?;
-                if stop.load(Ordering::Relaxed) {
-                    return Err(OperationsError::busy());
-                }
-                state.tunnel_socket = Some(
-                    new.socket
-                        .try_clone()
-                        .map_err(|_| OperationsError::busy())?,
-                );
-                if let Some(control) = control {
-                    state.control = Some(control);
-                }
-                state.reconnects += 1;
-                state.status = "connected";
-                state.last_error = None;
-                Ok((new, listener))
-            })();
-            match result {
-                Ok((new, new_listener)) => {
-                    tunnel = new;
-                    listener = new_listener;
+            match reconnect(&host, &target, &auth, &stop) {
+                Ok(tunnel) => {
+                    tracing::info!(node_id=%target.node_id, elapsed_seconds=started.elapsed().as_secs(),
+                        "SSH monitoring tunnel restored");
+                    connection = Some(tunnel);
                     break;
                 }
-                Err(error)
-                    if error.0 == StatusCode::UNAUTHORIZED || error.0 == StatusCode::CONFLICT =>
-                {
-                    if let Ok(mut state) = host.state.lock() {
-                        state.last_error = Some(error.1);
-                    }
-                    finish(&host, &stop, "authentication_required");
-                    // No tight retries against bad credentials or changed host keys.
-                    return;
-                }
                 Err(error) => {
-                    if let Ok(mut state) = host.state.lock() {
+                    let (status, retry) = budget.failed(&error);
+                    if let Ok(mut state) = host.state.lock()
+                        && state
+                            .stop
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &stop))
+                    {
+                        if state.status != status || state.last_error != Some(error.1) {
+                            tracing::warn!(node_id=%target.node_id, status, cause=error.1,
+                                "SSH monitoring recovery changed state");
+                        }
                         state.last_error = Some(error.1);
+                        state.retry_attempt = budget.failures;
+                        state.status = status;
+                    }
+                    if !retry {
+                        finish(&host, &stop, status);
+                        return;
+                    }
+                    if !stop.wait(RETRY_INTERVAL) {
+                        return;
                     }
                 }
             }
@@ -841,24 +1013,33 @@ fn would_block(error: &ssh2::Error) -> bool {
 }
 fn pump(
     host: &Host,
-    session: &Session,
+    tunnel: &Connection,
     listener: &mut ssh2::Listener,
-    stop: &AtomicBool,
+    stop: &MonitorStop,
     local: SocketAddr,
-) -> Result<(), ()> {
+) -> Result<(), &'static str> {
+    let session = &tunnel.session;
     session.set_blocking(false);
     let mut pipes: Vec<Pipe> = Vec::new();
     let mut keepalive = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        if keepalive.elapsed() >= Duration::from_secs(15) {
+    while !stop.cancelled() {
+        if keepalive.elapsed() >= KEEPALIVE_INTERVAL {
+            if tunnel
+                .socket
+                .take_error()
+                .map_err(|_| "无法检查 SSH 套接字状态")?
+                .is_some()
+            {
+                return Err("SSH 隧道 TCP 连接超时或中断");
+            }
             if let Err(error) = session.keepalive_send()
                 && !would_block(&error)
             {
-                return Err(());
+                return Err("SSH 隧道保活失败");
             }
             // Serialize keepalive with control commands/terminal. No new login.
             let (admin, control) = {
-                let state = host.state.lock().map_err(|_| ())?;
+                let state = host.state.lock().map_err(|_| "SSH 连接状态不可用")?;
                 (
                     state.admin.as_ref().and_then(|cached| cached.lease().ok()),
                     state
@@ -872,7 +1053,7 @@ fn pump(
             if let Some(lease) = admin
                 && lease.keepalive_send().is_err()
             {
-                let mut state = host.state.lock().map_err(|_| ())?;
+                let mut state = host.state.lock().map_err(|_| "SSH 连接状态不可用")?;
                 if state
                     .admin
                     .as_ref()
@@ -884,7 +1065,7 @@ fn pump(
             if let Some(lease) = control
                 && lease.keepalive_send().is_err()
             {
-                let mut state = host.state.lock().map_err(|_| ())?;
+                let mut state = host.state.lock().map_err(|_| "SSH 连接状态不可用")?;
                 if state
                     .control
                     .as_ref()
@@ -892,7 +1073,7 @@ fn pump(
                 {
                     state.control = None;
                 }
-                return Err(());
+                return Err("SSH 控制连接保活失败");
             }
             keepalive = Instant::now();
         }
@@ -902,7 +1083,9 @@ fn pump(
                     // Only the controller's fixed local HTTPS listener is reachable;
                     // remote channel metadata cannot select another destination.
                     if let Ok(socket) = TcpStream::connect_timeout(&local, Duration::from_secs(1)) {
-                        socket.set_nonblocking(true).map_err(|_| ())?;
+                        socket
+                            .set_nonblocking(true)
+                            .map_err(|_| "SSH 连接状态不可用")?;
                         let _ = socket.set_nodelay(true);
                         pipes.push(Pipe {
                             channel,
@@ -927,7 +1110,7 @@ fn pump(
                     }
                 }
                 Err(error) if would_block(&error) => {}
-                Err(_) => return Err(()),
+                Err(_) => return Err("SSH 回环隧道监听中断"),
             }
         }
         pipes.retain_mut(|pipe| pipe.tick().unwrap_or(false));
@@ -1072,19 +1255,68 @@ mod tests {
         drop(core); assert_eq!(host.slots.available_permits(),3);
     }
     #[test]
-    fn reconnects_wait_one_minute_and_stop_after_three_attempts() {
-        for attempt in 0..3 {
-            assert_eq!(retry_delay(attempt), Some(Duration::from_secs(60)));
+    fn unavailable_network_keeps_waiting_without_consuming_authenticated_recovery_budget() {
+        let mut budget = RetryBudget::default();
+        for _ in 0..10 {
+            for cause in [TCP_CONNECT_FAILED, SSH_HANDSHAKE_FAILED] {
+                assert_eq!(
+                    budget.failed(&OperationsError::ssh(cause)),
+                    ("waiting_network", true)
+                );
+            }
         }
-        for attempt in 3..100 {
-            assert_eq!(retry_delay(attempt), None);
+        assert_eq!(budget.failures, 0);
+        let remap = OperationsError::ssh("forward setup denied");
+        assert_eq!(budget.failed(&remap), ("reconnecting", true));
+        assert_eq!(budget.failed(&remap), ("reconnecting", true));
+        assert_eq!(budget.failed(&remap), ("retry_exhausted", false));
+        for code in [StatusCode::UNAUTHORIZED, StatusCode::CONFLICT] {
+            assert_eq!(
+                RetryBudget::default().failed(&OperationsError(code, "pin or credentials")),
+                ("authentication_required", false)
+            );
         }
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn timeout_is_scoped_to_the_configured_socket_and_survives_fd_clone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let tunnel = TcpStream::connect(endpoint).unwrap();
+        let direct = TcpStream::connect(endpoint).unwrap();
+        let ssh_descriptor = tunnel.try_clone().unwrap();
+        configure_monitoring_socket(&tunnel).unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&ssh_descriptor)
+                .tcp_user_timeout()
+                .unwrap(),
+            Some(TCP_ACK_TIMEOUT)
+        );
+        assert!(socket2::SockRef::from(&tunnel).keepalive().unwrap());
+        assert_eq!(
+            socket2::SockRef::from(&direct).tcp_user_timeout().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn stopping_a_monitor_wakes_the_network_wait() {
+        let stop = Arc::new(MonitorStop::default());
+        let wait = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(wait.wait(RETRY_INTERVAL)).unwrap();
+        });
+        stop.cancel();
+        assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    }
+
     #[test]
     fn exhausted_worker_cleanup_never_stops_a_newer_transport() {
         let host = Host::default();
-        let old = Arc::new(AtomicBool::new(false));
-        let current = Arc::new(AtomicBool::new(false));
+        let old = Arc::new(MonitorStop::default());
+        let current = Arc::new(MonitorStop::default());
         host.state.lock().unwrap().stop = Some(current.clone());
         finish(&host, &old, "retry_exhausted");
         assert!(host.state.lock().unwrap().stop.is_some());

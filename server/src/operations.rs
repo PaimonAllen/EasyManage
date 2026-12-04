@@ -46,6 +46,14 @@ mod admin_credentials;
 #[cfg(target_os = "linux")]
 mod platform_update;
 
+#[path = "data_backup.rs"]
+#[cfg(target_os = "linux")]
+mod data_backup;
+
+#[path = "disk_benchmark.rs"]
+#[cfg(target_os = "linux")]
+mod disk_benchmark;
+
 #[path = "disk_space.rs"]
 #[cfg(target_os = "linux")]
 mod disk_space;
@@ -81,6 +89,10 @@ struct OperationsState {
     platform_update_cache: platform_update::Cache,
     #[cfg(target_os = "linux")]
     disk_space: disk_space::Scans,
+    #[cfg(target_os = "linux")]
+    benchmarks: disk_benchmark::Jobs,
+    #[cfg(target_os = "linux")]
+    backup: Arc<data_backup::Tasks>,
 }
 
 #[derive(Default)]
@@ -391,6 +403,10 @@ pub fn router(
         platform_update_cache: platform_update::Cache::default(),
         #[cfg(target_os = "linux")]
         disk_space: disk_space::Scans::default(),
+        #[cfg(target_os = "linux")]
+        benchmarks: Default::default(),
+        #[cfg(target_os = "linux")]
+        backup: Arc::default(),
     };
     #[cfg(target_os = "linux")]
     machines::restore_ssh(state.clone());
@@ -398,6 +414,8 @@ pub fn router(
     agent_service::initialize(state.clone());
     #[cfg(target_os = "linux")]
     disk_space::initialize(state.clone());
+    #[cfg(target_os = "linux")]
+    state.backup.clone().watch_shutdown();
     Router::new()
         .route("/api/v1/operations/targets", get(list_targets))
         .route("/api/v1/operations/recovery", get(recovery_status))
@@ -421,8 +439,28 @@ pub fn router(
         .merge(machine_routes())
         .merge(platform_update_routes())
         .merge(disk_space_routes())
+        .merge(disk_benchmark_routes())
         .layer(DefaultBodyLimit::max(MAX_FRAME_BYTES))
+        .merge(data_backup_routes())
         .with_state(state)
+}
+
+fn data_backup_routes() -> Router<OperationsState> {
+    #[cfg(target_os = "linux")]
+    {
+        data_backup::router()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Router::new()
+    }
+}
+
+fn disk_benchmark_routes() -> Router<OperationsState> {
+    #[cfg(target_os = "linux")]
+    { disk_benchmark::router() }
+    #[cfg(not(target_os = "linux"))]
+    { Router::new() }
 }
 
 fn disk_space_routes() -> Router<OperationsState> {

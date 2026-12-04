@@ -28,8 +28,14 @@ export function availabilityBuckets(history:string){
     return {index,up,down,known,unknown:5-known,samples:[...codes].map(availabilitySample),state:known===0?"unknown":down===0?(slow?"slow":"up"):up===0?"down":"mixed"};
   });
 }
+export function isIngressScore(score:ReputationScore){
+  return score.method==="ingress_api"||score.method==="ingress_manual";
+}
+export function isManualScore(score:ReputationScore){
+  return score.method==="manual"||score.method==="ingress_manual";
+}
 export function nodeEgressEvidence(node:ProxyLabNode):ReputationScore|undefined{
-  const scores=node.scores.filter(s=>s.revision===node.revision&&s.ip);
+  const scores=node.scores.filter(s=>s.revision===node.revision&&s.ip&&!isIngressScore(s));
   const detected=scores.filter(s=>s.method==="api");
   return [...(detected.length?detected:scores)].sort((a,b)=>Date.parse(b.checked_at)-Date.parse(a.checked_at))[0];
 }
@@ -38,11 +44,12 @@ export function nodeEgress(node:ProxyLabNode):string|null{
 }
 export function currentScore(node:ProxyLabNode,score:ReputationScore,now=Date.now()){
   const at=Date.parse(score.observed_at??score.checked_at);
-  return score.revision===node.revision&&score.ip===nodeEgress(node)&&["ok","manual"].includes(score.state)
+  const expectedIp=isIngressScore(score)?node.ingress_ip:nodeEgress(node);
+  return score.revision===node.revision&&Boolean(score.ip)&&score.ip===expectedIp&&["ok","manual"].includes(score.state)
     &&score.purity!==null&&Number.isFinite(score.purity)&&Number.isFinite(at)&&now-at<=24*60*60_000&&at<=now+5*60_000;
 }
 export function reputationMean(node:ProxyLabNode,now=Date.now()){
-  const scores=node.scores.filter(s=>currentScore(node,s,now));
+  const scores=node.scores.filter(s=>!isIngressScore(s)&&currentScore(node,s,now));
   return scores.length?{value:scores.reduce((total,s)=>total+(s.purity??0),0)/scores.length,count:scores.length}:null;
 }
 export function nodeRegion(node:ProxyLabNode){

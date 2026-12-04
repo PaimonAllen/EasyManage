@@ -60,7 +60,7 @@ export function CollectionSettings() {
         <tr><td><strong>软件包与运行服务</strong></td><td>软件包及服务清单独立小时缓存，需新版 Agent</td><td>每小时</td><td className="number">3600 秒</td><td>固定小时采集</td></tr>
         <tr><td><strong>编程环境</strong></td><td>编程工具与运行时安装信息；复用原始快照，不重复扫描路径</td><td>每 12 小时</td><td className="number">43200 秒</td><td>独立采集周期</td></tr>
         <tr><td><strong>服务器安全配置</strong></td><td>AppArmor、ASLR、ptrace、Kernel Lockdown；独立缓存，需新版 Agent</td><td>每小时一次</td><td className="number">3600 秒</td><td>固定小时采集</td></tr>
-        <tr><td><strong>设备详情</strong></td><td>处理器、主板、内存条、显卡、显示器、磁盘、声卡、物理网卡</td><td>每天一次</td><td className="number">86400 秒</td><td>固定日采集</td></tr>
+        <tr><td><strong>设备详情</strong></td><td>处理器、主板、内存条、显卡、显示器、磁盘、声卡、物理网卡</td><td>每 24 小时</td><td className="number">86400 秒</td><td>固定日采集</td></tr>
       </tbody></table></div>
       <div className="collection-settings-actions">
         <button className="button button--secondary button--small" type="button" disabled={busy || !dirty} onClick={() => { setDraft(data.policy); setDirty(false); setMessage(""); }}>撤销未保存修改 / 重新加载</button>

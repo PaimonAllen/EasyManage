@@ -34,7 +34,8 @@ window.fetch=async(url,options={})=>{
 function Fixture(){
  const [route,setRoute]=useState(location.hash);
  useEffect(()=>{const change=()=>setRoute(location.hash);window.addEventListener("hashchange",change);return()=>window.removeEventListener("hashchange",change);},[]);
- return route==="#/storage"?React.createElement(ScanBackNavigation,null,React.createElement(ScanProgress,{scan:{id:"animation-fixture",status:"running",progress:{estimated_percent:37.4}}}),React.createElement(PagedSpaceVisualization,{nodeId:"browser-node",scanId:"browser-scan",result,onChoosePath:()=>{}})):React.createElement("main",null,React.createElement("h1",{id:"outside"},"设备总览"),React.createElement("a",{id:"enter",href:"#/storage"},"进入存储"));
+ const navigation=React.createElement("nav",{"aria-label":"主导航"},[["overview","设备总览"],["storage","存储"],["data-backup","数据备份"]].map(([id,label])=>React.createElement("a",{key:id,href:"#/"+id},label)));
+ return React.createElement(React.Fragment,null,navigation,route==="#/storage"?React.createElement(ScanBackNavigation,null,React.createElement(ScanProgress,{scan:{id:"animation-fixture",status:"running",progress:{estimated_percent:37.4}}}),React.createElement(PagedSpaceVisualization,{nodeId:"browser-node",scanId:"browser-scan",result,onChoosePath:()=>{}})):React.createElement("main",null,React.createElement("h1",{id:"outside"},route==="#/data-backup"?"数据备份":"设备总览"),React.createElement("a",{id:"enter",href:"#/storage"},"进入存储")));
 }
 createRoot(document.getElementById("root")).render(React.createElement(React.StrictMode,null,React.createElement(Fixture)));
 `;
@@ -94,6 +95,43 @@ try{
  assert.equal(await page.evaluate(()=>window.scanCalls.some(call=>call.method!=="GET")),false);
  accept=true;await page.evaluate(()=>history.back());await page.locator("#outside").waitFor();
  assert.equal(dialogs,2);assert.match(page.url(),/#\/overview$/);
+ for (const legacy of [false,true]) {
+   const tab=await browser.newPage();
+   if(legacy)await tab.addInitScript(()=>Object.defineProperty(window,"navigation",{value:undefined,configurable:true}));
+   tab.setDefaultTimeout(4500);
+   let prompts=0,confirmExit=false;
+   tab.on("dialog",async dialog=>{prompts++;if(confirmExit)await dialog.accept();else await dialog.dismiss();});
+   tab.on("pageerror",e=>errors.push(e.message));
+   const nav=tab.getByRole("navigation",{name:"主导航"});
+   const root=tab.locator(".disk-explorer__name").filter({hasText:"alpha"});
+   async function guarded(){await tab.waitForFunction(()=>history.state?.["easymanage.scan-back.v1"]?.role==="guard");}
+   await tab.goto(base+"#/overview");
+   await nav.getByText("存储").click();await root.waitFor();await guarded();
+   await nav.getByText("存储").click();await guarded();
+   assert.equal(prompts,0,"clicking the current tab at root");
+   await nav.getByText("数据备份").click();
+   await tab.getByRole("heading",{name:"数据备份"}).waitFor();
+   assert.equal(prompts,0,"tab switch from scan root");
+   await tab.evaluate(()=>history.back());await root.waitFor();await guarded();
+   await tab.evaluate(()=>history.forward());await tab.getByRole("heading",{name:"数据备份"}).waitFor();
+   assert.equal(prompts,0,"browser Forward across pages");
+   await nav.getByText("存储").click();await root.dblclick();
+   const child=tab.locator(".disk-explorer__name").filter({hasText:"beta"});
+   await child.waitFor();
+   await nav.getByText("存储").click();await guarded();await child.waitFor();
+   await nav.getByText("设备总览").focus();await tab.keyboard.press("Enter");
+   await tab.getByRole("heading",{name:"设备总览"}).waitFor();
+   assert.equal(prompts,0,"keyboard page switch from a child directory");
+   await tab.evaluate(()=>history.back());await child.waitFor();await guarded();
+   await tab.evaluate(()=>history.back());await root.waitFor();
+   assert.equal(prompts,0,"browser Back from child only returns to parent");
+   await tab.evaluate(()=>history.back());
+   for(let i=0;i<100&&prompts===0;i++)await tab.waitForTimeout(15);
+   assert.equal(prompts,1);assert.equal(new URL(tab.url()).hash,"#/storage");
+   confirmExit=true;await tab.evaluate(()=>history.back());await tab.getByRole("heading",{name:"数据备份"}).waitFor();
+   assert.equal(prompts,2,"confirm leaves for the page that opened this storage visit");
+   await tab.close();
+ }
  assert.deepEqual(errors,[]);
- console.log("PASS real Chromium directory Back, StrictMode, F5 recovery, cancel/confirm native dialog, original route exit and no scan mutations");
+ console.log("PASS Chromium tab switches at root and nested paths, keyboard navigation, Forward, directory Back, cancellation, confirmed exit, reload and older browser fallback");
 }finally{await browser?.close();await server.close();}

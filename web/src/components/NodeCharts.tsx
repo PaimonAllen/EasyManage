@@ -32,6 +32,11 @@ function gpuMemoryCapacity(used: number, total: number) {
   return `${Math.round(used / mib)}/${Math.round(total / mib)} MiB`;
 }
 
+function cpuFrequencyAndThreads(averageMhz: number | undefined, threads: number) {
+  const gigahertz = averageMhz === undefined ? "—" : (averageMhz / 1000).toFixed(2);
+  return `${gigahertz}GHz@${threads}T`;
+}
+
 function rateScale(values: number[]) {
   const peak = Math.max(1024, ...values.filter((value) => Number.isFinite(value) && value >= 0));
   const power = 10 ** Math.floor(Math.log10(peak));
@@ -84,8 +89,8 @@ export function NodeCharts({ node, history, historyError, liveSamples, temperatu
   const frequencyAt=Date.parse(frequency?.collected_at??"");
   const frequencyFresh=node.online&&Number.isFinite(frequencyAt)&&frequencyAt<=checkedAt&&checkedAt-frequencyAt<=90_000;
   const hasFrequency=frequencyFresh&&frequency&&Number.isFinite(frequency.average_mhz)&&frequency.average_mhz>0;
-  const frequencyLabel=hasFrequency?`均频 ${(frequency.average_mhz/1000).toFixed(2)} GHz`:"均频 —";
-  const cpuDetail=`${cpus.length>1?`${cpus.length} 颗 CPU · `:""}${frequencyLabel} · ${node.cpu_logical_cores} 线程 · Load ${metrics.load_average_one == null ? "—" : metrics.load_average_one.toFixed(2)}`;
+  const frequencyLabel = cpuFrequencyAndThreads(hasFrequency ? frequency.average_mhz : undefined, node.cpu_logical_cores);
+  const cpuDetail=`${cpus.length>1?`${cpus.length} 颗 CPU · `:""}${frequencyLabel} · Load ${metrics.load_average_one == null ? "—" : metrics.load_average_one.toFixed(2)}`;
   const cpuDetailTitle=hasFrequency?`${cpuDetail}；${frequency.logical_cpus} 个有效逻辑 CPU（含空闲），内核报告范围 ${(frequency.minimum_mhz/1000).toFixed(2)}–${(frequency.maximum_mhz/1000).toFixed(2)} GHz；采集于 ${new Date(frequency.collected_at).toLocaleString()}，30 秒缓存；频率变化不等同于热降频。`
     :`${cpuDetail}；${frequency?"频率数据已过期或节点离线":"暂无频率数据；旧 Agent 需更新，不支持的系统不会伪造频率"}。`;
   const networkMax = rateScale([rx, tx, ...points.flatMap((point) => [point.network_received_bytes_per_second, point.network_transmitted_bytes_per_second])]);
@@ -147,8 +152,8 @@ export function NodeCharts({ node, history, historyError, liveSamples, temperatu
           const samples=cpuSocketPoints([...temperatureSnapshots,metrics],cpu.id);
           const at=cpu.frequency?Date.parse(cpu.frequency.collected_at):NaN;
           const frequencyKnown=node.online&&Number.isFinite(at)&&at<=checkedAt&&checkedAt-at<=90_000&&cpu.frequency&&cpu.frequency.average_mhz>0;
-          const frequencyLabel=frequencyKnown?`均频 ${(cpu.frequency!.average_mhz/1000).toFixed(2)} GHz`:"均频 —";
-          return <HistoryChart key={cpu.id} {...common} title={`CPU ${cpu.id}`} detail={`${frequencyLabel} · ${cpu.logical_cpus} 线程${cpu.physical_cores?` / ${cpu.physical_cores} 核`:""}`}
+          const frequencyLabel = cpuFrequencyAndThreads(frequencyKnown ? cpu.frequency!.average_mhz : undefined, cpu.logical_cpus);
+          return <HistoryChart key={cpu.id} {...common} title={`CPU ${cpu.id}`} detail={`${frequencyLabel}${cpu.physical_cores?` / ${cpu.physical_cores} 核`:""}`}
             detailTitle={`${cpu.model||node.cpu_model} · 物理插槽 ${cpu.id} · ${cpu.frequency?`频率采集于 ${cpu.frequency.collected_at}，30 秒缓存`:"频率未采集"}`}
             headline={cpu.usage_percent==null?"—":`${cpu.usage_percent.toFixed(1)}%`} maxValue={100} maxLabel="100%" gapSeconds={Math.max(35,(metrics.collection_policy?.report_seconds??10)*2+5)} emptyLabel="等待此 CPU 的采样"
             temperature={{points:samples.temperature,value:thermalFresh?cpu.temperature_celsius:null,gapSeconds:thermalSeconds*2+15,detail:`仅显示可对应物理插槽 ${cpu.id} 的温度；不复用整机最高温度`}}

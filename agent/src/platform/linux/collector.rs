@@ -1,9 +1,9 @@
 use super::inventory::{ExtendedInventory, issue};
 use super::{
-    cpu_frequency, hardware, mounts, network_capacity, network_counters, permissions, security,
-    temperature,
+    block_devices, cpu_frequency, hardware, mounts, network_capacity, network_counters,
+    permissions, security, temperature,
 };
-use crate::platform::common::gpu;
+use crate::platform::common::{HARDWARE_REFRESH_INTERVAL, gpu, hardware_refresh_delay};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -62,7 +62,7 @@ pub struct Collector {
     cached_storage: Option<PlatformStorageMetric>,
     storage_refreshed_at: Option<Instant>,
     hardware: Option<HardwareDetails>,
-    hardware_refreshed_at: Option<Instant>,
+    hardware_refresh_at: Instant,
     store: Store,
 }
 
@@ -88,15 +88,16 @@ impl Collector {
             None
         };
         let hardware = store
-            .hardware_details(extended.privilege.uid)
+            .hardware_details(&extended.privilege)
             .await
             .ok()
-            .flatten()
-            .filter(|details| hardware::cache_age(details.collected_at, Utc::now()).is_some());
-        let hardware_refreshed_at = hardware
-            .as_ref()
-            .and_then(|details| hardware::cache_age(details.collected_at, Utc::now()))
-            .and_then(|age| Instant::now().checked_sub(age));
+            .flatten();
+        let now = Utc::now();
+        let hardware = hardware.filter(|details| details.collected_at <= now);
+        let hardware_refresh_at = Instant::now()
+            + hardware.as_ref().map_or(Duration::ZERO, |details| {
+                hardware_refresh_delay(details.collected_at, now)
+            });
 
         let network_capacity =
             network_capacity::Sampler::load(state_database, extended.privilege.uid, store).await;
@@ -146,7 +147,7 @@ impl Collector {
             cached_storage: None,
             storage_refreshed_at: None,
             hardware,
-            hardware_refreshed_at,
+            hardware_refresh_at,
             store: store.clone(),
         }
     }
@@ -323,34 +324,33 @@ impl Collector {
         if let Some(message) = &self.gpu_issue {
             collection_issues.push(issue("gpu", &message));
         }
-        if self
-            .hardware_refreshed_at
-            .is_none_or(|at| at.elapsed() >= hardware::INTERVAL)
-        {
+        if Instant::now() >= self.hardware_refresh_at {
             let inventory = self.inventory().ok();
             let memory_total = self.system.total_memory();
             let gpus = self.cached_gpus.clone();
-            let disks = self.extended.block_devices.clone();
+            let disks = block_devices::read_hardware_disks().await;
             match tokio::task::spawn_blocking(move || {
-                hardware::collect(inventory, memory_total, &gpus, &disks)
+                hardware::collect(inventory, memory_total, &gpus, disks.as_deref().ok())
             })
             .await
             {
                 Ok(details) => {
                     if let Err(error) = self
                         .store
-                        .save_hardware_details(self.extended.privilege.uid, &details)
+                        .save_hardware_details(&self.extended.privilege, &details)
                         .await
                     {
                         tracing::warn!(%error, "hardware cache could not be persisted");
                     }
+                    self.hardware_refresh_at =
+                        Instant::now() + hardware_refresh_delay(details.collected_at, Utc::now());
                     self.hardware = Some(details);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "hardware inventory failed; retaining prior snapshot")
+                    self.hardware_refresh_at = Instant::now() + HARDWARE_REFRESH_INTERVAL;
+                    tracing::warn!(%error, "hardware inventory failed; retaining prior snapshot");
                 }
             }
-            self.hardware_refreshed_at = Some(Instant::now());
         }
         if self
             .storage_refreshed_at
@@ -613,7 +613,7 @@ mod tests {
         collector.gpu_refreshed_at = Some(Instant::now());
         collector.disk_collected_at = Some(chrono::Utc::now());
         collector.temperature_refreshed_at = Some(Instant::now());
-        collector.hardware_refreshed_at = Some(Instant::now());
+        collector.hardware_refresh_at = Instant::now() + Duration::from_secs(60);
         for _ in 0..3 {
             let snapshot = tokio::time::timeout(Duration::from_millis(500), collector.collect())
                 .await

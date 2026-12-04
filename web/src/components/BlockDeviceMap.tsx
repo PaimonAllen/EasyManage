@@ -92,13 +92,14 @@ function DeviceCard({ device, disks, showBoot }: { device: BlockDevice; disks: D
   const trailingFreePercent = trailingFreeStart !== null && trailingFreeStart < device.size_bytes
     ? ((device.size_bytes - trailingFreeStart) / device.size_bytes) * 100 : 0;
   const knownHdd = recording?.kind === "smr" || recording?.kind === "cmr";
-  const driveKind = knownHdd ? "机械硬盘" : solidState(device)?"固态硬盘":device.rotational===true?"机械硬盘":"块设备";
+  const ssd = !knownHdd && solidState(device);
+  const driveKind = knownHdd ? "机械硬盘" : ssd?"固态硬盘":device.rotational===true?"机械硬盘":"块设备";
   const title=blockDeviceTitle(device);
   const childKind=isWindowsDevice(device)&&device.children.length>0&&device.children.every(isPartition)?"分区":"下属设备";
   return <section className="storage-device">
     <header className="storage-device__header">
       <div>
-        <h3 title={device.path??device.name}>{title} <span>{device.kind === "disk" ? driveKind : device.kind}</span>{recording && <button
+        <h3 title={device.path??device.name}>{title} <span>{device.kind === "disk" ? driveKind : device.kind}</span>{ssd && <span className="storage-ssd-badge" title="固态硬盘（SSD）">SSD</span>}{recording && <button
           type="button"
           className={`storage-recording-badge storage-recording-badge--${recording.kind}`}
           onClick={() => setShowRecording(value => !value)}

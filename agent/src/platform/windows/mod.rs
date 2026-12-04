@@ -1,7 +1,10 @@
 //! Windows native metrics and bounded pwsh inventory. Slow observations never
 //! block the one-second lane; failed sections preserve their original timestamps.
 pub(crate) mod paths;
-use crate::{platform::PlatformCollector, store::Store};
+use crate::{
+    platform::{PlatformCollector, common::hardware_refresh_delay},
+    store::Store,
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use easymanage_protocol::*;
@@ -81,7 +84,6 @@ fn checked_section(section: &str, value: Value) -> Result<Value> {
         "sockets" => canonical::<Vec<CpuSocketMetric>>(value),
         "users" => canonical::<Vec<UserStatus>>(value),
         "proxy" => canonical::<Vec<ProxyService>>(value),
-        "hardware" => canonical::<HardwareDetails>(value),
         "permissions" => canonical::<PermissionAudit>(value),
         "network" => Ok(
             json!({"interfaces":canonical::<Vec<NetworkInterface>>(value["interfaces"].clone())?,"routes":canonical::<Vec<RouteInfo>>(value["routes"].clone())?}),
@@ -145,11 +147,31 @@ pub(crate) struct NativeCollector {
     state_database: PathBuf,
     storage: Option<PlatformStorageMetric>,
     storage_at: Option<Instant>,
+    hardware_refresh_at: Instant,
+    store: Store,
 }
 impl NativeCollector {
-    fn update_section(&mut self, section: &str, raw: Value) -> Result<()> {
+    async fn update_section(&mut self, section: &str, raw: Value) -> Result<()> {
         if section == "software" {
             self.software = serde_json::from_value(raw)?;
+            return Ok(());
+        }
+        if section == "hardware" {
+            let details: HardwareDetails = serde_json::from_value(raw)?;
+            anyhow::ensure!(
+                details.valid() && details.collected_at <= Utc::now(),
+                "invalid Windows hardware details"
+            );
+            if let Err(error) = self
+                .store
+                .save_hardware_details(&self.privilege, &details)
+                .await
+            {
+                tracing::warn!(%error, "hardware cache could not be persisted");
+            }
+            self.hardware_refresh_at =
+                Instant::now() + hardware_refresh_delay(details.collected_at, Utc::now());
+            self.values["hardware_details"] = json!(details);
             return Ok(());
         }
         let result = checked_section(section, raw)?;
@@ -157,7 +179,6 @@ impl NativeCollector {
             "sockets" => self.values["cpu_sockets"] = result,
             "users" => self.values["users"] = result,
             "proxy" => self.values["proxy_services"] = result,
-            "hardware" => self.values["hardware_details"] = result,
             "permissions" => self.values["permission_audit"] = result,
             _ => {
                 if let Value::Object(fields) = result {
@@ -189,7 +210,7 @@ impl Drop for NativeCollector {
     }
 }
 impl PlatformCollector for NativeCollector {
-    async fn initialize(state_database: &Path, _store: &Store) -> Result<Self> {
+    async fn initialize(state_database: &Path, store: &Store) -> Result<Self> {
         let process = ProcessSampler::default();
         let identity = powershell(json!({"identity":true})).await?;
         let identity = &identity["identity"];
@@ -228,6 +249,14 @@ impl PlatformCollector for NativeCollector {
             cpu_logical_cores: system.cpus().len() as u32,
             cpu_physical_cores: System::physical_core_count().map(|n| n as u32),
         };
+        let hardware = store.hardware_details(&privilege).await.ok().flatten();
+        let now = Utc::now();
+        let mut values = json!({});
+        let mut hardware_refresh_at = Instant::now();
+        if let Some(details) = hardware.filter(|details| details.collected_at <= now) {
+            hardware_refresh_at += hardware_refresh_delay(details.collected_at, now);
+            values["hardware_details"] = json!(details);
+        }
         Ok(Self {
             system,
             networks: Networks::new_with_refreshed_list(),
@@ -238,7 +267,7 @@ impl PlatformCollector for NativeCollector {
             policy: CollectionPolicy::default(),
             privilege,
             inventory,
-            values: json!({}),
+            values,
             software: SoftwareInventory::default(),
             timestamps: HashMap::new(),
             inventory_task: None,
@@ -259,6 +288,8 @@ impl PlatformCollector for NativeCollector {
             state_database: state_database.into(),
             storage: None,
             storage_at: None,
+            hardware_refresh_at,
+            store: store.clone(),
         })
     }
     fn apply_policy(&mut self, policy: CollectionPolicy) {
@@ -361,12 +392,15 @@ impl PlatformCollector for NativeCollector {
                         for section in requested {
                             if let Some(raw) = value.as_object_mut().and_then(|v| v.remove(section))
                             {
-                                if self.update_section(section, raw).is_err() {
-                                    self.issues.push(CollectionIssue{component:section.into(),message:"Windows inventory format unavailable; last valid observation retained".into()});
-                                    continue;
+                                if self.update_section(section, raw).await.is_err() {
+                                    self.issues.push(CollectionIssue {
+                                        component: section.into(),
+                                        message: "Windows inventory format unavailable; last valid observation retained".into(),
+                                    });
+                                } else if section != "hardware" {
+                                    self.timestamps
+                                        .insert(section, (Instant::now(), Utc::now()));
                                 }
-                                self.timestamps
-                                    .insert(section, (Instant::now(), Utc::now()));
                             }
                         }
                         if let Ok(issues) =
@@ -398,7 +432,6 @@ impl PlatformCollector for NativeCollector {
                 ("programming", 43200, true),
                 ("ai_tools", 300, true),
                 ("proxy", 300, self.policy.proxy_enabled.unwrap_or(true)),
-                ("hardware", 86400, true),
                 ("sockets", self.policy.node_seconds, true),
                 (
                     "permissions",
@@ -415,6 +448,10 @@ impl PlatformCollector for NativeCollector {
                     request[name] = true.into();
                     requested.push(name);
                 }
+            }
+            if Instant::now() >= self.hardware_refresh_at {
+                request["hardware"] = true.into();
+                requested.push("hardware");
             }
             if !requested.is_empty() {
                 self.inventory_task = Some(tokio::spawn(async move {

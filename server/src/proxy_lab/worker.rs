@@ -709,6 +709,51 @@ async fn execute_score(
         .map(|n| (n.id, n.definition.clone()))
         .collect();
     let prepared = engine::prepare(&runnable).await;
+    progress(
+        state,
+        job,
+        0,
+        "查询所选节点的 Net.Coffee 入口 IP 评分",
+        "running",
+    )
+    .await;
+    let coffee = score::netcoffee_client().ok();
+    let mut by_ip = HashMap::<_, score::Score>::new();
+    let mut rate_limited = false;
+    let mut ingress_scored = 0;
+    for node in &nodes {
+        let value = if let Some(ip) = prepared.ingress_ip(node.id) {
+            if let Some(previous) = by_ip.get(&ip) {
+                previous.clone()
+            } else {
+                let value = match &coffee {
+                    _ if rate_limited => score::Score::netcoffee(
+                        Some(ip),
+                        "rate_limited",
+                        "Net.Coffee 本批限流，剩余入口查询已暂停",
+                    ),
+                    Some(client) => score::query_netcoffee(client, ip).await,
+                    None => score::Score::netcoffee(
+                        Some(ip),
+                        "unavailable",
+                        "无法初始化 Net.Coffee 查询客户端",
+                    ),
+                };
+                rate_limited |= value.state == "rate_limited";
+                by_ip.insert(ip, value.clone());
+                value
+            }
+        } else {
+            let reason = prepared
+                .rejection(node.id)
+                .map(|(_, detail)| detail)
+                .or(node.unsupported.as_deref())
+                .unwrap_or("未确认节点公网入口 IP");
+            score::Score::netcoffee(None, "unavailable", reason)
+        };
+        ingress_scored += usize::from(value.state == "ok" && value.purity.is_some());
+        state.save_score(node.id, node.revision, &value).await?;
+    }
     let mut engine = if prepared.has_proxies() {
         engine::Engine::from_prepared(&state.shared.vault, &prepared, true)
             .await
@@ -768,12 +813,16 @@ async fn execute_score(
         match egress {
             Ok((client, ip)) => {
                 confirmed += 1;
-                let mut queries = stream::iter(score::PROVIDERS)
-                    .map(|provider| {
-                        let client = client.clone();
-                        async move { score::query(&client, &provider, ip).await }
-                    })
-                    .buffer_unordered(3);
+                let mut queries = stream::iter(
+                    score::PROVIDERS
+                        .into_iter()
+                        .filter(|provider| provider.scope == "egress"),
+                )
+                .map(|provider| {
+                    let client = client.clone();
+                    async move { score::query(&client, &provider, ip).await }
+                })
+                .buffer_unordered(3);
                 let mut has_score = false;
                 while let Some(value) = queries.next().await {
                     has_score |= value.state == "ok" && value.raw_score.is_some();
@@ -782,7 +831,10 @@ async fn execute_score(
                 scored += usize::from(has_score);
             }
             Err((status, reason)) => {
-                for provider in &score::PROVIDERS {
+                for provider in score::PROVIDERS
+                    .iter()
+                    .filter(|provider| provider.scope == "egress")
+                {
                     let value = score::Score::unavailable(provider.id, status, &reason);
                     state.save_score(node.id, node.revision, &value).await?;
                 }
@@ -802,7 +854,7 @@ async fn execute_score(
         engine.shutdown().await;
     }
     let total = selected.len();
-    let (status, message) = if confirmed == 0 {
+    let (status, message) = if confirmed == 0 && ingress_scored == 0 {
         let detail = if total == 1 {
             last_failure.as_str()
         } else {
@@ -813,7 +865,7 @@ async fn execute_score(
         (
             "success",
             format!(
-                "已确认 {confirmed}/{total} 个节点的公网出口 IP，{scored} 个节点取得有效评分。"
+                "Net.Coffee 为 {ingress_scored}/{total} 个节点取得入口评分。已确认 {confirmed}/{total} 个节点的公网出口 IP，{scored} 个节点取得出口评分。"
             ),
         )
     };

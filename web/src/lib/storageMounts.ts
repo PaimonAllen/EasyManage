@@ -32,6 +32,19 @@ export function sharedStorage(disks:DiskMetric[]):Map<string,SharedStorage>{
   return result;
 }
 
+export function collapseSharedMounts(disks:DiskMetric[], sharing:ReadonlyMap<string,SharedStorage>):DiskMetric[]{
+  const visible = new Set(disks);
+  for (const group of new Set(sharing.values())) {
+    const members = group.members.filter(disk => visible.has(disk));
+    if (members.length < 2) continue;
+    const representative = members.find(disk => disk.mount_point === "/") ?? members.find(capacityKnown) ?? members[0];
+    for (const disk of members) {
+      if (disk !== representative) visible.delete(disk);
+    }
+  }
+  return disks.filter(disk => visible.has(disk));
+}
+
 // Common directory choices show the original shared data mount, rather than
 // one bind entry per home user. Keep separate disks and unknown identities.
 export function directoryScanMounts(disks:DiskMetric[]):DiskMetric[]{

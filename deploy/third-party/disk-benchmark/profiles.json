@@ -1,0 +1,1 @@
+[{"kib": 1024, "queue": 8, "threads": 1, "random": false}, {"kib": 1024, "queue": 1, "threads": 1, "random": false}, {"kib": 4, "queue": 32, "threads": 1, "random": true}, {"kib": 4, "queue": 1, "threads": 1, "random": true}]

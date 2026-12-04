@@ -1,3 +1,4 @@
+use crate::platform::common::command::read_command;
 use easymanage_protocol::BlockDevice;
 use serde_json::Value;
 use std::fs;
@@ -7,6 +8,16 @@ use std::path::Path;
 const MAX_DEVICES: usize = 256;
 const MAX_DEPTH: usize = 8;
 const SECTOR_BYTES: u64 = 512;
+
+pub(super) async fn read_hardware_disks() -> io::Result<Vec<BlockDevice>> {
+    let output = read_command(
+        "lsblk",
+        &["-J", "-b", "-d", "-o", "NAME,PATH,TYPE,SIZE,MODEL,TRAN"],
+        1024 * 1024,
+    )
+    .await?;
+    parse(&output)
+}
 
 pub fn parse(output: &str) -> io::Result<Vec<BlockDevice>> {
     let value: Value = serde_json::from_str(output).map_err(io::Error::other)?;

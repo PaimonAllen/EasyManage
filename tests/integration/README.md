@@ -119,3 +119,11 @@ Windows pwsh discovery: `windows_pwsh_discovery.ps1 -DiscoveryPath <runtime/src/
 超级传输回归：在上述私有网络中以 namespace root 创建不连接宿主的 dummy 网卡 transfer0，地址 10.233.0.1/24，可添加无网关的 default dev transfer0 路由供 Chromium 发现直连接口；随后嵌套 user namespace 映射回非 root UID，保留私有 /tmp 可写，再运行 isolated_smoke.py --super-transfer-only。入口仅允许 lo 和该 dummy 网卡，拒绝宿主网络及外部网关。验证真实 WebCrypto、96 MiB 密文中转与暂停/F5 续传、发送端离线缓存恢复、20 MiB RTCDataChannel 直连、重启及旧平台回退/再次升级。Playwright 和 Chromium 单独只读映射到 /tmp/browser-deps，不加入平台运行依赖。
 
 如果源码快照位于 tmpfs，磁盘扫描入口还须把仓库的合成 tests/integration/fixtures 从本地磁盘只读映射到同名测试路径，避免把内存文件系统误当成受支持的本地磁盘；测试不得放宽生产扫描器的文件系统白名单。
+
+### 数据备份
+
+先用 `cargo build -p easymanage-server --locked --jobs 2` 编译。使用本页的隔离入口，将工作区和编译产物只读映射到私有目录。将测试脚本替换为 `tests/integration/data_backup_smoke.py`，传入 `--server-binary` 和宿主网络、挂载命名空间 ID，省略 `--agent-binary`。需 PostgreSQL 18、Python Paramiko、`nice` 和 `ionice`。如调试目标路径是符号链接，用 `realpath` 解析二进制后单独只读映射。
+
+测试创建两个隔离 SSH 端点、私有 PostgreSQL 和 HTTPS 服务。覆盖同大小同时间戳的文件内容变化、块级复用、SSH 断线与暂停续传、原样文件和链接、右侧多余文件的增量快照、快照轮换、会话隔离和临时校验清理。
+
+浏览器用例额外传入 `--web-root` 指向隔离环境中的前端构建目录，并用 `--browser-script /tmp/work/web/tests/data-backup-browser.mjs` 启动。将 Playwright 安装目录及其 Chromium 浏览器缓存分别置于 `/tmp/browser-tools/node_modules` 和 `/tmp/browser-tools/browsers`。用例验证导航、左右差异和关闭运行中标签页后重新查看任务。

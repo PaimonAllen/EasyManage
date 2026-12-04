@@ -490,103 +490,95 @@ async fn redeploy(
     )
 }
 
-/// Restore only previously enabled tunnels. Never reinstall/reconfigure remote
-/// services, authenticate a soft-deleted target, or invent another node identity.
+/// Restore only previously enabled tunnels to their original node and port.
 pub(super) fn restore_ssh(state: OperationsState) {
     tokio::spawn(async move {
         crate::database::wait_for_initialization(&state.initialized).await;
         let Ok(targets) = load_all_targets(&state.registry) else {
             return;
         };
-        for target in targets
-            .into_iter()
-            .filter(|t| !t.disabled && t.connection_mode == ssh_transport::Mode::Ssh)
+        if !targets
+            .iter()
+            .any(|target| !target.disabled && target.connection_mode == ssh_transport::Mode::Ssh)
         {
-            let active = sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM nodes n WHERE n.id=$1 AND n.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM agent_service_controls s WHERE s.node_id=n.id AND (s.desired_stopped OR s.state<>'running')))")
-                .bind(target.node_id).fetch_one(&state.pool).await.unwrap_or(false);
+            return;
+        }
+        let Ok(ca) = agent_ca(&state) else {
+            tracing::warn!("SSH monitoring restore requires the platform CA");
+            return;
+        };
+        let mut local = None;
+        for attempt in 0..5 {
+            match local_https(&state, &ca).await {
+                Ok(address) => {
+                    local = Some(address);
+                    break;
+                }
+                Err(error) if attempt == 4 => {
+                    tracing::warn!(
+                        cause = error.1,
+                        "SSH monitoring restore requires local HTTPS"
+                    );
+                }
+                Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+            }
+        }
+        let Some(local) = local else { return };
+        for selected in targets
+            .into_iter()
+            .filter(|target| target.connection_mode == ssh_transport::Mode::Ssh)
+        {
+            // Serialize admission with a manual disconnect, redeploy or stop.
+            // Re-read the target because its mode or identity may have changed.
+            let Ok(_lease) = acquire_node_lease(&state.limits, selected.node_id, true, false)
+            else {
+                continue;
+            };
+            let Some(target) = load_all_targets(&state.registry).ok().and_then(|targets| {
+                targets.into_iter().find(|target| {
+                    target.node_id == selected.node_id
+                        && !target.disabled
+                        && target.connection_mode == ssh_transport::Mode::Ssh
+                })
+            }) else {
+                continue;
+            };
+            let active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM nodes n WHERE n.id=$1 AND n.deleted_at IS NULL                  AND NOT EXISTS(SELECT 1 FROM agent_service_controls s WHERE s.node_id=n.id                      AND (s.desired_stopped OR s.state<>'running')))"
+            )
+            .bind(target.node_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(false);
             if !active {
                 continue;
             }
-            match ssh_vault::load(&state.registry, &target) {
-                Ok(saved) if saved.enabled => {}
+            let saved = match ssh_vault::load(&state.registry, &target) {
+                Ok(saved) if saved.enabled => saved,
                 Ok(_) => continue,
                 Err(error) => {
-                    ssh_transport::restore_status(&target, "authentication_required", 0, error.1);
+                    ssh_transport::restore_status(&target, "authentication_required", error.1);
                     continue;
                 }
+            };
+            let valid_url = target
+                .ssh_remote_port
+                .filter(|port| *port != 0)
+                .is_some_and(|port| {
+                    target.server_url.as_deref()
+                        == Some(format!("https://127.0.0.1:{port}").as_str())
+                });
+            if !valid_url {
+                ssh_transport::restore_status(
+                    &target,
+                    "retry_exhausted",
+                    "SSH 上报地址或回环端口无效",
+                );
+                continue;
             }
-            let state = state.clone();
-            let handle = tokio::runtime::Handle::current();
-            // A sleeping restore worker must not hold Tokio runtime shutdown
-            // open for two minutes when the platform itself is restarted.
-            std::thread::spawn(move || {
-                for attempt in 1..=ssh_transport::RETRY_LIMIT {
-                    if ssh_transport::status(&target)["status"] == "connected" {
-                        return;
-                    }
-                    let result = (|| {
-                        // Release the GUI lease before waiting between attempts.
-                        let _lease = target_and_lease(&state, target.node_id, true)?;
-                        handle.block_on(agent_service::require_running(
-                            &state.pool,
-                            target.node_id,
-                        ))?;
-                        let saved = ssh_vault::load(&state.registry, &target)?;
-                        if !saved.enabled {
-                            return Err(OperationsError::bad_request("SSH 自动恢复已暂停"));
-                        }
-                        let port = target.ssh_remote_port.ok_or(OperationsError::registry())?;
-                        if target.server_url.as_deref()
-                            != Some(format!("https://127.0.0.1:{port}").as_str())
-                        {
-                            return Err(OperationsError::registry());
-                        }
-                        let ca = agent_ca(&state)?;
-                        let local = checked_local_https(&state, &handle, &ca)?;
-                        let mut session =
-                            ssh_transport::onboarding(SocketAddr::new(target.host, target.port))?;
-                        ssh_transport::verify_lease(&session, &target)?;
-                        let auth = saved.auth();
-                        auth.authenticate(&session)?;
-                        ssh_transport::start(&target, auth, &mut session, local)?;
-                        Ok::<_, OperationsError>(())
-                    })();
-                    match result {
-                        Ok(()) => return,
-                        Err(error)
-                            if matches!(
-                                error.0,
-                                StatusCode::UNAUTHORIZED
-                                    | StatusCode::CONFLICT
-                                    | StatusCode::BAD_REQUEST
-                            ) =>
-                        {
-                            ssh_transport::restore_status(
-                                &target,
-                                "authentication_required",
-                                attempt,
-                                error.1,
-                            );
-                            return;
-                        }
-                        Err(error) => {
-                            ssh_transport::restore_status(
-                                &target,
-                                if attempt == ssh_transport::RETRY_LIMIT {
-                                    "retry_exhausted"
-                                } else {
-                                    "reconnecting"
-                                },
-                                attempt,
-                                error.1,
-                            );
-                            if attempt < ssh_transport::RETRY_LIMIT {
-                                std::thread::sleep(ssh_transport::RETRY_INTERVAL);
-                            }
-                        }
-                    }
-                }
-            });
+            if let Err(error) = ssh_transport::restore(target.clone(), saved.auth(), local) {
+                ssh_transport::restore_status(&target, "retry_exhausted", error.1);
+            }
         }
     });
 }
@@ -1738,6 +1730,10 @@ fn checked_local_https(
     handle: &tokio::runtime::Handle,
     ca: &[u8],
 ) -> Result<SocketAddr, OperationsError> {
+    handle.block_on(local_https(state, ca))
+}
+
+async fn local_https(state: &OperationsState, ca: &[u8]) -> Result<SocketAddr, OperationsError> {
     // The Agent validates this loopback IP through the tunnel as well. Never
     // disable certificate/hostname checks or copy the platform private key.
     let local = SocketAddr::from(([127, 0, 0, 1], state.config.bind_address.port()));
@@ -1750,14 +1746,12 @@ fn checked_local_https(
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| OperationsError::registry())?;
-    let ready = handle.block_on(async {
-        crate::network::service_request(
-            client.get(format!("https://{local}/api/v1/health/ready")),
-            easymanage_protocol::NetworkGroup::HttpProbe,
-        )
-        .await
-        .is_ok_and(|response| response.status.is_success())
-    });
+    let ready = crate::network::service_request(
+        client.get(format!("https://{local}/api/v1/health/ready")),
+        easymanage_protocol::NetworkGroup::HttpProbe,
+    )
+    .await
+    .is_ok_and(|response| response.status.is_success());
     if !ready {
         return Err(OperationsError::ssh(
             "SSH 上报需要平台回环 HTTPS 可达且证书包含 127.0.0.1；请检查 CA/证书，不会跳过校验",
